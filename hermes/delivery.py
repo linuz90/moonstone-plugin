@@ -210,6 +210,9 @@ class Delivery:
         self.stopping = threading.Event()
         self.activity_handled = lambda device, alert: False
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        # Cloudflare, in front of the forwarder, refuses urllib's default User-Agent
+        # ("Python-urllib/3.x") with a 403 (error 1010) before the forwarder sees the request.
+        self.http.addheaders = [("User-Agent", "Moonstone-Plugin-Hermes")]
         self.worker = threading.Thread(target=self._work, name="moonstone-push", daemon=True)
         self.worker.start()
 

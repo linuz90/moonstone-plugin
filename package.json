@@ -1,6 +1,6 @@
 {
   "name": "moonstone",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Sealed push notifications for Moonstone: routes alerts on your own gateway and encrypts them to your device.",
   "license": "MIT",
   "type": "module",

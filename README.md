@@ -48,7 +48,7 @@ The exact message format, what the forwarder does with it and how it answers are
 ### OpenClaw
 
 ```sh
-openclaw plugins install git:linuz90/moonstone-plugin#v0.6.0 --force --accept-capabilities
+openclaw plugins install git:linuz90/moonstone-plugin#v0.6.1 --force --accept-capabilities
 openclaw plugins enable moonstone
 ```
 
@@ -60,7 +60,7 @@ openclaw plugins enable moonstone
 hermes plugins install linuz90/moonstone-plugin#hermes --enable
 ```
 
-Install it in every profile selected in Moonstone, using `hermes -p <profile> plugins install … --enable` for named profiles. Restart Hermes after installation to load its observers and routes; current dashboards can hot-mount the routes, while the legacy API listener mounts only at startup. To pin a reviewed commit, add `--ref <40-character-sha>`.
+Install it in every profile selected in Moonstone, using `hermes -p <profile> plugins install … --enable` for named profiles. A first install goes live at once on Hermes 0.22.7 and later, in the dashboard and the running gateway. An update over a copy a profile already runs reaches the dashboard's other profiles only after a restart of Hermes, dashboard included, and the legacy API listener mounts only at startup. To pin a reviewed commit, add `--ref <40-character-sha>`.
 
 ### Then, in Moonstone
 

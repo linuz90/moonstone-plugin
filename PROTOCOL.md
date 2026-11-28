@@ -77,6 +77,8 @@ Content-Type: application/json
 
 `kind` is `silent` for a `refresh`, and `alert` for everything else. That one word is all the forwarder learns about what happened.
 
+Send a `User-Agent` of your own on this and the activity route. Cloudflare sits in front of Moonstone's forwarder and refuses some libraries' defaults, Python's `Python-urllib/3.x` among them, with a 403 (`error code: 1010`) that never reaches the forwarder.
+
 The forwarder accepts a sealed body of exactly 2867 base64url characters and nothing else, so nothing a sender writes reaches a screen. It allows 60 pushes a minute per device, counted after the token check, so nobody else can spend a device's allowance. It keeps the token only as a hash. It keeps no record of a delivery: nothing in storage or logs, failures included. It sends an alert to Apple as "Moonstone / New notification" with `mutable-content`, and a silent push as a background push at priority 5. The sealed body and device id ride beside them, untouched.
 
 | Answer | Meaning | Plugin does |
@@ -86,6 +88,7 @@ The forwarder accepts a sealed body of exactly 2867 base64url characters and not
 | 401, 410 | Bad token, or the device is gone | Removes the device |
 | 404 | No such route on this forwarder | Keeps the device: it says nothing about it |
 | 413, 400 | Malformed | Logs it, a bug |
+| 403 | Cloudflare refused the request before the forwarder saw it (see `User-Agent` above) | Logs it, a bug |
 | 429 | Over the device's rate limit | Drops this push, honoring `Retry-After` if it retries |
 | 502 | APNs refused, failed or didn't answer within 4 seconds | Retries once |
 | None | A timeout or a dropped connection | Retries once |

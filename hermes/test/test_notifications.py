@@ -231,11 +231,12 @@ class DeliveryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.devices = Devices(self.temp.name)
-        self.received, self.statuses = [], []
+        self.received, self.statuses, self.agents = [], [], []
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
+                owner.agents.append(self.headers.get("User-Agent"))
                 owner.received.append((self.headers.get("Authorization"), json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
                 status = owner.statuses.pop(0) if owner.statuses else 200
                 if status == 0:  # No answer at all: the connection drops.
@@ -291,6 +292,15 @@ class DeliveryTests(unittest.TestCase):
         envelope = self.received[-1][1]
         self.assertEqual(envelope["kind"], "silent")
         self.assertNotIn("body", open_record(unbase(envelope["sealed"]), self.private, unbase(self.device["auth"])))
+
+    def test_posts_carry_the_plugins_own_user_agent(self):
+        # Cloudflare, in front of the relay, refuses Python's default User-Agent (403, error 1010).
+        self.delivery.send(self.device, self.alert)
+        self.assertTrue(self.delivery._activity_post(self.device, {"event": "update"}))
+        self.assertEqual(len(self.agents), 2)
+        for agent in self.agents:
+            self.assertTrue(agent)
+            self.assertNotIn("Python-urllib", agent)
 
     def test_no_answer_is_tried_once_more_with_the_same_body(self):
         self.statuses[:] = [0]
