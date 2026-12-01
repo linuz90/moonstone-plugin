@@ -12,8 +12,14 @@ from .cron import CronDelivery, adapter as cron_adapter
 from . import guide
 
 LOG = logging.getLogger("moonstone.notifications")
-VERSION = "0.7.0"
+VERSION = "0.10.1"
 PROTOCOL = 2  # Bumped whenever a device needs something new from this plugin. PROTOCOL.md.
+
+# Match the Hermes relay's allowlist. See README.md, "What could break between Hermes releases".
+MESSAGING_PLATFORMS = frozenset((
+    "telegram", "discord", "whatsapp", "whatsapp_cloud", "slack", "signal", "mattermost",
+    "matrix", "email", "sms", "dingtalk", "feishu", "wecom", "weixin", "bluebubbles", "qqbot", "yuanbao",
+))
 
 # Hermes puts a platform's hint in the system prompt of each chat on it, and of each scheduled job
 # delivering to it. Without one, a Moonstone chat was told nothing about files, and its agent offered to
@@ -38,13 +44,13 @@ def reply_kind(session, platform=""):
 
 class Notifications:
     version = VERSION
+    max_registration = MAX_REGISTRATION
 
     def __init__(self, ctx, devices):
         self.ctx = ctx
         self.devices = devices
         self.delivery = Delivery(devices)
         self.activities = Activities(devices, self.delivery)
-        self.delivery.activity_handled = self.activities.handles
         if devices is not None:
             self.activities.sync()
         self.replies = {}
@@ -66,8 +72,16 @@ class Notifications:
                  "sessionKey": f"agent:{self.profile}:{session}", **fields}
         self.delivery.submit(alert)
 
-    def started(self, session_id="", turn_id=None, **_):
-        self.activities.start(f"agent:{self.profile}:{session_id}", turn_id)
+    def started(self, session_id="", turn_id=None, task_id="", **_):
+        self.activities.start(f"agent:{self.profile}:{session_id}", turn_id, task_id)
+
+    def tool_started(self, session_id="", turn_id="", tool_name="", tool_call_id="", task_id="", **_):
+        if not session_id or not turn_id:
+            return
+        try:
+            self.activities.tool(f"agent:{self.profile}:{session_id}", turn_id, tool_name, tool_call_id, task_id)
+        except (OSError, ValueError):
+            pass  # Activity storage failures must not affect a tool call.
 
     def resolved(self, request_id="", session_id="", **_):
         self.activities.human(f"agent:{self.profile}:{session_id}", request_id, resolved=True)
@@ -100,19 +114,33 @@ class Notifications:
                 fields["body"] = body
             self.route(kind, session_id, **fields)
 
-    def human(self, kind="", request_id="", session_id="", session_key="", prompt="", **_):
-        if not request_id:
+    def human(self, kind="", request_id="", session_id="", session_key="", prompt="", platform="", **_):
+        if not request_id or kind not in ("approval", "clarify"):
             return
+        source = {"askedIn": platform} if isinstance(platform, str) and platform in MESSAGING_PLATFORMS else {}
+        # The alert is queued ahead of the row's update, so the update can't take its place in a
+        # full queue, and a row that can't be told doesn't stop it.
+        if kind == "approval":
+            self.route("approval", session_id, title="Approval needed", body=prompt,
+                       approvalId="hermes:" + request_id, **source)
+        elif kind == "clarify":
+            self.route("question", session_id, title="A question for you", body=prompt,
+                       questionId="hermes:" + request_id, **source)
         # Hermes supplies the exact turn-bound routing key even when tool observability uses
         # a newer compression segment. Keep normal sealed routing unchanged.
         activity_session = session_key if isinstance(session_key, str) and session_key else session_id
-        self.activities.human(f"agent:{self.profile}:{activity_session}", request_id)
-        if kind == "approval":
-            self.route("approval", session_id, title="Approval needed", body=prompt,
-                       approvalId="hermes:" + request_id)
-        elif kind == "clarify":
-            self.route("question", session_id, title="A question for you", body=prompt,
-                       questionId="hermes:" + request_id)
+        try:
+            self.activities.human(f"agent:{self.profile}:{activity_session}", request_id)
+        except (OSError, ValueError):
+            pass  # Registration storage failures must not affect a turn.
+
+    def status(self):
+        devices = self.devices.all()
+        deliveries = self.delivery.deliveries
+        return {"version": self.version, "protocol": PROTOCOL, "liveActivities": 2, "mutes": 1,
+                "channelRequests": 1, "devices": [
+                    {"id": d["id"], "name": d["name"], "text": d["text"], "delivery": deliveries.get(d["id"])}
+                    for d in devices]}
 
     def wire(self, app, adapter):
         from aiohttp import web  # Already part of Hermes's API server.
@@ -134,11 +162,7 @@ class Notifications:
             return next((d for d in self.devices.all() if d["id"] == request.match_info["id"]), None)
 
         async def status(request):
-            devices = await asyncio.to_thread(self.devices.all)
-            deliveries = await asyncio.to_thread(lambda: self.delivery.deliveries)
-            return web.json_response({"version": VERSION, "protocol": PROTOCOL, "liveActivities": 2, "mutes": 1, "devices": [
-                {"id": d["id"], "name": d["name"], "text": d["text"],
-                 "delivery": deliveries.get(d["id"])} for d in devices]})
+            return web.json_response(await asyncio.to_thread(self.status))
 
         async def add(request):
             if request.content_length is not None and request.content_length > MAX_REGISTRATION:
@@ -205,6 +229,7 @@ def register(ctx):
     # on_session_start has no native turn ID in Hermes. pre_llm_call does, before the model runs.
     notifications.cron = CronDelivery(home, notifications.route)
     ctx.register_hook("pre_tool_call", notifications.cron.before_tool)
+    ctx.register_hook("pre_tool_call", notifications.tool_started)
     guide.register(ctx, VERSION)
     ctx.register_platform("moonstone", "Moonstone", adapter_factory=lambda config: cron_adapter(notifications.cron, config),
                           check_fn=lambda: True, cron_deliver_env_var="MOONSTONE_HOME_CHANNEL",

@@ -25,7 +25,7 @@ SPEC = importlib.util.spec_from_file_location("moonstone_test_plugin", ROOT / "_
 plugin = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = plugin
 SPEC.loader.exec_module(plugin)
-from moonstone_test_plugin.delivery import MAX_MUTED, Devices, Delivery, for_device, registration
+from moonstone_test_plugin.delivery import MAX_FOLLOWED, MAX_MUTED, MAX_REGISTRATION, Devices, Delivery, for_device, registration
 from moonstone_test_plugin.seal import encode, seal
 
 
@@ -69,6 +69,13 @@ def recipient(origin="http://127.0.0.1:1"):
     return private, device
 
 
+def full_registration(device):
+    def key(i):
+        return f"agent:default:telegram:{i:03d}".ljust(512, "😀")
+    return dict(device, otherChannels=False, muted={key(i): 0 for i in range(MAX_MUTED)},
+                followed=[key(i) for i in range(MAX_FOLLOWED)])
+
+
 class MutedChatTests(unittest.TestCase):
     def test_a_muted_chats_reply_goes_out_silent_and_what_waits_still_alerts(self):
         _, device = recipient()
@@ -92,6 +99,36 @@ class MutedChatTests(unittest.TestCase):
                       {f"agent:juno:{i}": 0 for i in range(MAX_MUTED + 1)}):
             with self.assertRaises(ValueError):
                 registration(dict(device, muted=muted))
+
+
+class ChannelRequestTests(unittest.TestCase):
+    def test_only_switched_off_devices_that_dont_follow_the_exact_channel_session_skip_its_requests(self):
+        key = "agent:research:opaque"
+        for kind in ("approval", "question"):
+            alert = dict(v=2, kind=kind, sessionKey=key, askedIn="telegram")
+            self.assertIsNone(for_device(alert, {"otherChannels": False}))
+            self.assertIsNone(for_device(alert, {"otherChannels": False, "followed": [key + ":other"]}))
+            self.assertIs(for_device(alert, {"otherChannels": False, "followed": [key]}), alert)
+            self.assertIs(for_device(alert, {"otherChannels": True}), alert)
+            self.assertIs(for_device(alert, {}), alert)
+            self.assertIsNotNone(for_device(dict(alert, askedIn=None), {"otherChannels": False}))
+            self.assertIsNotNone(for_device(dict(alert, test="n"), {"otherChannels": False}))
+
+    def test_channel_request_preferences_are_checked_before_storage(self):
+        _, device = recipient()
+        full = full_registration(device)
+        self.assertEqual(registration(full), full)
+        self.assertNotIn("otherChannels", registration(device))
+        self.assertIs(registration(dict(device, otherChannels=True))["otherChannels"], True)
+        for invalid in (None, 0, "false"):
+            with self.assertRaises(ValueError):
+                registration(dict(device, otherChannels=invalid))
+        for empty in (None, []):
+            self.assertNotIn("followed", registration(dict(device, followed=empty)))
+        for invalid in ({}, ["telegram:1"], [12], [None], [full["followed"][0] + "x"],
+                        full["followed"] + ["agent:default:one"]):
+            with self.assertRaises(ValueError):
+                registration(dict(device, followed=invalid))
 
 
 class SealTests(unittest.TestCase):
@@ -121,6 +158,20 @@ class SealTests(unittest.TestCase):
 
 
 class RoutingTests(unittest.TestCase):
+    def test_human_requests_use_the_hook_platform(self):
+        with patch.object(plugin, "Delivery") as delivery:
+            observer = plugin.Notifications(SimpleNamespace(profile_name="research"), None)
+            submit = delivery.return_value.submit
+            for kind in ("approval", "clarify"):
+                for platform in ("telegram", "slack", "whatsapp_cloud", "weixin", "yuanbao"):
+                    observer.human(kind=kind, request_id="r1", session_id="opaque", platform=platform)
+                    alert = submit.call_args.args[0]
+                    self.assertEqual(alert["askedIn"], platform)
+                    self.assertEqual(alert["sessionKey"], "agent:research:opaque")
+                for platform in (None, "moonstone", "cron", "cli", "wecom_callback", "linear", ["telegram"]):
+                    observer.human(kind=kind, request_id="r1", session_id="opaque", platform=platform)
+                    self.assertNotIn("askedIn", submit.call_args.args[0])
+
     def test_turns_and_human_input(self):
         with patch.object(plugin, "Delivery") as delivery:
             ctx = SimpleNamespace(profile_name="default", current_cron_execution=lambda: None)
@@ -152,6 +203,9 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(submit.call_args.args[0]["approvalId"], "hermes:a")
             observer.human(kind="clarify", request_id="q", session_id="other", prompt="Which?")
             self.assertEqual(submit.call_args.args[0]["questionId"], "hermes:q")
+            with patch.object(observer.activities, "human", side_effect=OSError("registrations unreadable")):
+                observer.human(kind="approval", request_id="b", session_id="other", prompt="echo safe")
+            self.assertEqual(submit.call_args.args[0]["approvalId"], "hermes:b", "a row that can't be told still alerts")
             before = submit.call_count
             observer.human(kind="sudo", request_id="s", session_id="other", prompt="Secret")
             self.assertEqual(submit.call_count, before)
@@ -181,8 +235,9 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
                 headers = {"Authorization": "Bearer test-profile-key"}
                 result = (await (await client.get("/v1/moonstone/status", headers=headers)).json())
                 self.assertEqual(result["liveActivities"], 2)
+                self.assertEqual(result["channelRequests"], 1)
                 self.assertEqual((await client.post(endpoint, json={"v": 9}, headers=headers)).status, 400)
-                self.assertEqual((await client.post(endpoint, data=b"x" * (64 * 1024 + 1), headers=headers)).status, 413)
+                self.assertEqual((await client.post(endpoint, data=b"x" * (MAX_REGISTRATION + 1), headers=headers)).status, 413)
                 raw = json.dumps(device).encode()
                 async def chunks():
                     yield raw[:15]
@@ -191,6 +246,9 @@ class RegistrationTests(unittest.IsolatedAsyncioTestCase):
                 response = await client.post(endpoint, data=chunks(), headers=headers)
                 self.assertEqual(response.status, 200)
                 self.assertEqual(observer.devices.all(), [device])
+                full = full_registration(device)
+                self.assertEqual((await client.post(endpoint, json=full, headers=headers)).status, 200)
+                self.assertEqual(observer.devices.all(), [full])
                 self.assertEqual(observer.devices.file.stat().st_mode & 0o777, 0o600)
                 observer.close()
                 self.assertEqual((await client.post(endpoint, json=device, headers=headers)).status, 503)
@@ -213,13 +271,16 @@ class DashboardRegistrationTests(unittest.IsolatedAsyncioTestCase):
                 app.include_router(api.router)
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                     _, device = recipient()
-                    self.assertEqual((await client.post("/devices", json=device)).status_code, 200)
+                    full = full_registration(device)
+                    self.assertEqual((await client.post("/devices", content=json.dumps(full))).status_code, 200)
+                    self.assertEqual(service.devices.all(), [full])
                     service.delivery.deliveries = {device["id"]: {"seq": 42, "status": 200, "at": 123}}
                     result = (await client.get("/status")).json()
                     self.assertEqual(result["liveActivities"], 2)
+                    self.assertEqual(result["channelRequests"], 1)
                     self.assertEqual(result["version"], plugin.VERSION)
                     self.assertEqual(result["devices"][0]["delivery"]["seq"], 42)
-                    self.assertEqual((await client.post("/devices", content=b"x" * (64 * 1024 + 1))).status_code, 413)
+                    self.assertEqual((await client.post("/devices", content=b"x" * (MAX_REGISTRATION + 1))).status_code, 413)
                     self.assertEqual((await client.post("/devices", json=[])).status_code, 400)
                     self.assertEqual((await client.post("/devices", json={"v": 99})).status_code, 400)
                     self.assertEqual((await client.delete("/devices/" + device["id"])).status_code, 200)
@@ -232,12 +293,15 @@ class DeliveryTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.devices = Devices(self.temp.name)
         self.received, self.statuses, self.agents = [], [], []
+        self.while_sending = None
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 owner.agents.append(self.headers.get("User-Agent"))
                 owner.received.append((self.headers.get("Authorization"), json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                if owner.while_sending:
+                    owner.while_sending()
                 status = owner.statuses.pop(0) if owner.statuses else 200
                 if status == 0:  # No answer at all: the connection drops.
                     self.close_connection = True
@@ -302,6 +366,24 @@ class DeliveryTests(unittest.TestCase):
             self.assertTrue(agent)
             self.assertNotIn("Python-urllib", agent)
 
+    def test_a_skipped_channel_request_sends_nothing_and_a_followed_one_seals_without_its_source(self):
+        key = "agent:default:opaque"
+        request = dict(v=2, kind="approval", approvalId="hermes:r1", sessionKey=key, askedIn="telegram")
+        self.devices.change(device=dict(self.device, otherChannels=False))
+        self.delivery.submit(request)
+        self.delivery.pending.join()
+        self.assertEqual(self.received, [])
+        self.assertEqual(self.delivery.deliveries, {})
+
+        self.devices.change(device=dict(self.device, otherChannels=False, followed=[key]))
+        self.delivery.submit(request)
+        self.delivery.pending.join()
+        [(_, envelope)] = self.received
+        self.assertEqual(envelope["kind"], "alert")
+        opened = open_record(unbase(envelope["sealed"]), self.private, unbase(self.device["auth"]))
+        self.assertEqual(opened["approvalId"], "hermes:r1")
+        self.assertNotIn("askedIn", opened)
+
     def test_no_answer_is_tried_once_more_with_the_same_body(self):
         self.statuses[:] = [0]
         before = len(self.received)
@@ -362,6 +444,38 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.devices.deliveries(), {})
         self.devices.change(remove=newer)
         self.assertEqual(sibling.deliveries(), {})
+
+    def test_a_follow_or_mute_change_keeps_delivery_health(self):
+        self.delivery.send(self.device, self.alert)
+        health = self.delivery.deliveries[self.device["id"]]
+        self.assertEqual(health["status"], 200)
+        self.devices.change(device=dict(self.device, muted={"agent:default:ios-native-other": 0},
+                                        otherChannels=False, followed=["agent:default:opaque"], name="Renamed", text=False))
+        self.assertEqual(self.delivery.deliveries, {self.device["id"]: health})
+
+    def test_an_answer_landing_after_a_mute_change_still_counts(self):
+        muted = dict(self.device, muted={"agent:default:ios-native-other": 0})
+        self.while_sending = lambda: self.devices.change(device=muted)
+        self.statuses[:] = [200]
+        self.delivery.send(self.device, self.alert)
+        self.assertEqual(self.delivery.deliveries[self.device["id"]]["status"], 200)
+        self.statuses[:] = [410]
+        self.delivery.send(self.device, self.alert)
+        self.assertEqual(self.devices.all(), [])
+
+    def test_one_unreadable_registration_leaves_the_others_reachable(self):
+        other = dict(self.device, id="other-device", forwarder=self.device["forwarder"].replace("test-device", "other-device"))
+        self.devices.change(device=other)
+        stored = json.loads(self.devices.file.read_text())
+        stored[1]["activities"] = [{"trackingID": "7b34eddb-598a-41e0-946e-fd7d0090a124", "sessionKey": "agent:default:x",
+                                    "mode": "long", "backgrounded": True, "eligible": False, "fromANewerPlugin": 1}]
+        self.devices.file.write_text(json.dumps(stored))
+        self.assertEqual(self.devices.all(), [self.device])
+        before = len(self.received)
+        self.delivery.submit(self.alert)
+        self.delivery.pending.join()
+        self.assertEqual(len(self.received) - before, 1)
+        self.assertEqual(self.delivery.deliveries[self.device["id"]]["status"], 200)
 
     def test_hook_submission_does_not_wait_for_network(self):
         entered, release = threading.Event(), threading.Event()

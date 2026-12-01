@@ -6,7 +6,7 @@ import { createOperatorApprovalsGatewayClient, GatewayClient, resolveGatewayAuth
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import { join } from "node:path";
 import { canRegister, DeviceFile, parseDevice, Sequence,             } from "./devices.js";
-import { approvalMessage, automationPostMessage, failedJobMessage, forDevice, hostKey, injectedMessage, inUseElsewhere, questionMessage, replyMessage, requestHoldMs, whileInUseElsewhere,                                  } from "./route.js";
+import { approvalMessage, automationPostMessage, failedJobMessage, forDevice, hostKey, injectedMessage, inUseElsewhere, questionMessage, replyMessage, requestHoldMs, RunsInChat, shouldSendRequest, whileInUseElsewhere,                                                      } from "./route.js";
 import { fit, seal } from "./seal.js";
 import { Activities } from "./activity.js";
 import { HeldFailures, repairBrief, repairsFailures } from "./failures.js";
@@ -15,8 +15,9 @@ import { registerConnectorApprovals } from "./connector-approvals.js";
 import { registerCredentials } from "./credentials.js";
 import { registerGuideTool } from "./guide.js";
 import { registerToolStatus } from "./tool-status.js";
+import { registerBrowserPointer } from "./browser-pointer.js";
 
-const VERSION = "0.6.1";
+const VERSION = "0.9.1";
 /** How long a reply quieted for a device waits before it's looked at again: the two minutes another
  * device counts as in use after its last stamp, plus a beat. */
 const RECHECK_MS = 150_000;
@@ -37,9 +38,10 @@ function readPresence(url        , auth                                       ) 
 const presenceList = (list         )                              =>
   Array.isArray(list) ? list.filter((entry) => entry && typeof entry === "object") : undefined;
 
-/** Whatever `ask` reads, on a backend connection that lasts that long and no more, or undefined
- * when it can't be read within 2 s. */
-function askGateway   (url        , auth                                       , ask                             )                         {
+/** Whatever `ask` reads, on a backend connection with `scopes` that lasts that long and no more,
+ * or undefined when it can't be read within `timeoutMs`. */
+function askGateway   (url        , auth                                       , ask                             ,
+                       { scopes = ["operator.read"], timeoutMs = 2_000 }                                            = {})                         {
   return new Promise((resolve) => {
     let done = false;
     const finish = (value               ) => {
@@ -56,10 +58,10 @@ function askGateway   (url        , auth                                       ,
       clientName: "gateway-client",
       clientDisplayName: "Moonstone notifications",
       mode: "backend",
-      scopes: ["operator.read"],
+      scopes,
       onHelloOk: () => { ask(client).then(finish, () => finish(undefined)); },
     });
-    const timer = setTimeout(() => finish(undefined), 2_000);
+    const timer = setTimeout(() => finish(undefined), timeoutMs);
     client.start();
   });
 }
@@ -74,6 +76,9 @@ export default definePluginEntry({
     registerToolStatus(api);
     registerCredentials(api);
     registerGuideTool(api, VERSION);
+    /** The agent's browser through this gateway's own `browser.request`, once the service has started. */
+    let browserGateway                                                                                                                                ;
+    const pointer = registerBrowserPointer(api, () => browserGateway);
     const log = api.logger;
     const state = join(api.runtime.state.resolveStateDir(process.env), "moonstone");
     const devices = new DeviceFile(join(state, "devices.json"));
@@ -84,9 +89,10 @@ export default definePluginEntry({
     // Whether each client is signed in: one that isn't misses its alerts with nothing else to show for it.
     const listening = { approvals: false, questions: false };
 
-    /** One device's copy: without message text if it asked for that. */
-    async function deliver(device        , message         )                  {
-      const stamped = { ...message, seq: sequence.next() };
+    /** One device's sealed copy, with routing-only fields removed. */
+    async function deliver(device        , message               )                  {
+      const { askedIn: _askedIn, ...wire } = message;
+      const stamped = { ...wire, seq: sequence.next() };
       const { body, title, ...rest } = stamped;
       const sealed = seal(fit(device.text === false ? rest : stamped), device.p256dh, device.auth);
       const post = () => fetch(device.forwarder, {
@@ -115,9 +121,12 @@ export default definePluginEntry({
       }
       note(response.status);
       // 404 stays: that's a forwarder without this route, which says nothing about the device.
+      // Only the registration this was sent with: one the app made since, with a new token, stays.
       if ([401, 410].includes(response.status)) {
-        devices.remove(device.id);
-        log.warn(`moonstone: removed ${device.id}, the forwarder answered ${response.status}`);
+        if (devices.remove(device.id, device.token)) {
+          activities.remove(device.id);
+          log.warn(`moonstone: removed ${device.id}, the forwarder answered ${response.status}`);
+        }
       } else if (response.status !== 200) {
         log.warn(`moonstone: forwarder answered ${response.status}`);
       }
@@ -199,7 +208,7 @@ export default definePluginEntry({
     }
 
     /** A request's alert on one device, once: what was held for it there goes with it. */
-    function alertRequest(device        , message         , request        ) {
+    function alertRequest(device        , message               , request        ) {
       const key = `${device.id}\n${request}`;
       unhold(key);
       if (alerted.has(key)) return;
@@ -212,7 +221,7 @@ export default definePluginEntry({
      * unanswered after a wait, so answering it there leaves no stale alert on them. An answer given
      * while an observer was offline goes unheard and the alert goes anyway; the app clears it on its
      * next connect, as it does any alert for a request no longer pending. */
-    function holdRequest(device        , message         , ms        , expiresAtMs                    , run        ) {
+    function holdRequest(device        , message               , ms        , expiresAtMs                    , run        ) {
       const request = requestId(message);
       const key = `${device.id}\n${request}`;
       if (alerted.has(key)) return;
@@ -222,7 +231,7 @@ export default definePluginEntry({
         if (run !== generation || settled.has(request) || lapsed(expiresAtMs)) return;
         // The registration as it is now.
         const current = devices.list().find((d) => d.id === device.id);
-        if (current) alertRequest(current, message, request);
+        if (current && shouldSendRequest(message, current)) alertRequest(current, message, request);
       }, ms);
       timer.unref?.();
       waiting.set(key, timer);
@@ -242,8 +251,10 @@ export default definePluginEntry({
      * so no device is quieted for it, and each alerts as sent. `expiresAtMs`: when a request lapses. */
     /** `run`: the `generation` the event arrived in, so one still being worked out at a stop sends nothing. */
     /** `toldIn`: a failed task's alert whose agent already told the person in that chat, for the
-     * devices that alert that chat's reply to skip (`HeldFailures`). */
-    async function send(message                , handled = new Set        (), { judged = true, expiresAtMs, run = generation, toldIn }                                                                            = {}) {
+     * devices that alert that chat's reply to skip (`HeldFailures`). A Live Activity row showing a
+     * request's chat never stands in for its alert: the row's Needs you is no notification, and the
+     * relay's answer to it says nothing of whether the card is on screen. */
+    async function send(message                      , { judged = true, expiresAtMs, run = generation, toldIn }                                                                            = {}) {
       if (!message) return;
       try {
         // A reply, an approval and a question wait when the person is using the app on another known device.
@@ -256,24 +267,33 @@ export default definePluginEntry({
         // Read after the wait: a device removed or changed meanwhile goes as it is now.
         for (const device of devices.list()) {
           if (toldIn && forDevice({ v: 2, kind: "reply", sessionKey: toldIn }, device.muted).kind === "reply") continue;
-          if (handled.has(device.id)) {
-            // Shown there already: nothing held for it there goes either.
-            if (request) unhold(`${device.id}\n${request}`);
+          if (request) {
+            if (!shouldSendRequest(message, device)) continue;
+            if (inUseElsewhere(device, present)) {
+              const ms = requestHoldMs(expiresAtMs);
+              if (ms > 0) { holdRequest(device, message, ms, expiresAtMs, run); continue; }
+            }
+            alertRequest(device, message, request);
             continue;
-          }
-          if (request && inUseElsewhere(device, present)) {
-            const ms = requestHoldMs(expiresAtMs);
-            if (ms > 0) { holdRequest(device, message, ms, expiresAtMs, run); continue; }
           }
           const shaped = forDevice(message, device.muted);
           const out = judged ? whileInUseElsewhere(shaped, device, present) : shaped.kind === "reply" ? { ...shaped, chosen: true } : shaped;
-          if (request) { alertRequest(device, out, request); continue; }
           if (shaped.kind === "reply" && out.kind === "refresh" && shaped.sessionKey) hold(device, shaped);
           else if (out.kind === "reply" && out.sessionKey) release(device.id, out.sessionKey);
           deliver(device, out).catch((error) => log.warn(`moonstone: send failed: ${error}`));
         }
       } catch (error) {
         log.warn(`moonstone: send failed: ${error}`);
+      }
+    }
+
+    /** A request's change on the Live Activity rows following its chat. A row that can't be told
+     * (the sequence file unwritable) keeps the request's alert going all the same. */
+    function updateRows(session                    , request        , resolved         ) {
+      try {
+        activities.human(session, request, resolved);
+      } catch {
+        // The alert goes out regardless.
       }
     }
 
@@ -285,6 +305,9 @@ export default definePluginEntry({
         liveActivities: 2,
         // Devices may send the chats they muted (PROTOCOL.md, Muted chats).
         mutes: 1,
+        channelRequests: 1,
+        // Drags in the agent's browser (`moonstone.browser.pointer`, browser-pointer.ts).
+        browserPointer: 1,
         ...(connectorApprovals ? { connectorApprovals: 1 } : {}),
         listening,
         devices: devices.list().map(({ id, name, text }) => ({ id, name, text, delivery: deliveries.get(id) })),
@@ -318,7 +341,7 @@ export default definePluginEntry({
     }, { scope: "operator.write" });
 
     // From 2026.11.10 a failure goes to the agent of the chat the job was made in first: failures.ts.
-    const failures = new HeldFailures((message, toldIn) => send(message, undefined, { toldIn }));
+    const failures = new HeldFailures((message, toldIn) => send(message, { toldIn }));
     const holdsFailures = repairsFailures(api.runtime?.version);
     api.on("cron_changed", (event) => {
       const message = failedJobMessage(event);
@@ -332,6 +355,7 @@ export default definePluginEntry({
 
     const seen = new Set        ();
     const posted = new Set        ();
+    const runsInChat = new RunsInChat();
     let stopAll                    = [];
 
     api.registerService({
@@ -347,12 +371,18 @@ export default definePluginEntry({
             if (data?.phase === "end" || data?.phase === "error") activities.end(sessionKey, runId, data.aborted === true ? "stopped" : data.phase === "error" || data.error ? "failed" : "replied", data.yielded === true);
           }
           if (sessionKey && (event.stream === "subagent" || (event.stream === "tool" && data?.name === "sessions_spawn"))) activities.progress(sessionKey, runId);
+          // A tool call starting, for the row's step: the embedded and CLI runtimes send a `tool`
+          // event, Codex only an `item` (docs/gateway.md), and a call that sends both counts once.
+          if (sessionKey && data?.phase === "start" && (event.stream === "tool" || (event.stream === "item" && data?.kind === "tool"))) {
+            activities.tool(sessionKey, runId, data.name, data.toolCallId);
+          }
           if (event.stream !== "lifecycle" || event.data?.phase !== "end") return;
           // A run's end can be republished: one push per run.
           if (seen.has(event.runId)) return;
           seen.add(event.runId);
           if (seen.size > 500) seen.delete(seen.values().next().value );
           const reply = replyMessage(event);
+          if (reply && sessionKey) runsInChat.replied(sessionKey);
           // A yielded run is still waiting on its helpers: its reply comes at its real end.
           if (sessionKey && event.data.yielded !== true) failures.ended(sessionKey, reply?.kind === "reply", runId);
           send(reply);
@@ -364,7 +394,8 @@ export default definePluginEntry({
         const offPosts = api.runtime.events.onSessionTranscriptUpdate((update) => {
           const brief = repairBrief(update);
           if (brief) failures.brief(brief);
-          const automation = automationPostMessage(update);
+          runsInChat.heard(update);
+          const automation = automationPostMessage(update, runsInChat);
           const message = automation ?? injectedMessage(update);
           if (!message) return;
           const id = update.messageId;
@@ -374,7 +405,7 @@ export default definePluginEntry({
             if (posted.size > 500) posted.delete(posted.values().next().value );
           }
           // Moonstone on the Mac alerts for an automation's post but not for a `chat.inject` message.
-          send(message, undefined, { judged: !!automation });
+          send(message, { judged: !!automation });
         });
 
         // Approvals: the SDK's client for approval channels sees every approval with
@@ -389,9 +420,9 @@ export default definePluginEntry({
             const resolved = frame.event.endsWith(".resolved");
             if (resolved) answered(`approval:${payload.id}`);
             const expiry = { expiresAtMs: typeof payload.expiresAtMs === "number" ? payload.expiresAtMs : undefined, run: generation };
-            void activities.human(payload.request?.sessionKey, `${frame.event.split(".")[0]}:${payload.id}`, resolved)
-              .then(handled => send(approvalMessage(frame.event, payload), handled, expiry))
-              .catch(() => send(approvalMessage(frame.event, payload), undefined, expiry));
+            // Start routing the alert before updating the row, as Hermes queues it first.
+            void send(approvalMessage(frame.event, payload), expiry);
+            updateRows(payload.request?.sessionKey, `${frame.event.split(".")[0]}:${payload.id}`, resolved);
           },
           onHelloOk: () => { listening.approvals = true; },
           onClose: () => { listening.approvals = false; },
@@ -403,6 +434,22 @@ export default definePluginEntry({
         const scheme = ctx.config.gateway?.tls?.enabled ? "wss" : "ws";
         const url = `${scheme}://127.0.0.1:${ctx.config.gateway?.port ?? 18789}`;
         presence = () => readPresence(url, auth);
+        pointer.open();
+        // Reads only (who holds control, the open tabs), which the owner's own scope answers.
+        browserGateway = {
+          async browser(requests) {
+            // In order, each once the one before answered: the pointer reads the tabs before control.
+            const answers = await askGateway(url, auth, async (client) => {
+              const answered        = [];
+              for (const { method, path, query } of requests) {
+                answered.push(await client.request("browser.request", { target: "host", method, path, ...(query ? { query } : {}) }));
+              }
+              return answered;
+            }, { scopes: ["operator.admin"], timeoutMs: 8_000 });
+            if (answers === undefined) throw new Error("the gateway's browser didn't answer");
+            return answers;
+          },
+        };
         // Each read stands on its own: presence showing the other device still in use counts even
         // if the read state didn't come, and a read chat counts even if presence didn't.
         readState = (sessionKey) => askGateway(url, auth, async (client) => {
@@ -423,9 +470,8 @@ export default definePluginEntry({
             const payload = frame.payload                       ;
             if (frame.event === "question.resolved") answered(`question:${payload.id}`);
             const expiry = { expiresAtMs: typeof payload.expiresAtMs === "number" ? payload.expiresAtMs : undefined, run: generation };
-            void activities.human(payload.sessionKey, `question:${payload.id}`, frame.event === "question.resolved")
-              .then(handled => send(questionMessage(frame.event, payload), handled, expiry))
-              .catch(() => send(questionMessage(frame.event, payload), undefined, expiry));
+            void send(questionMessage(frame.event, payload), expiry);
+            updateRows(payload.sessionKey, `question:${payload.id}`, frame.event === "question.resolved");
           },
           onHelloOk: () => { listening.questions = true; },
           onClose: () => { listening.questions = false; },
@@ -436,6 +482,10 @@ export default definePluginEntry({
       },
       stop() {
         failures.close();
+        // Its releases go out on sockets of their own, so they don't need the gateway; the
+        // stop waits for them (`stopped`, below, is set synchronously).
+        const released = pointer.close();
+        browserGateway = undefined;
         for (const stop of stopAll) stop();
         stopAll = [];
         stopped = true;
@@ -445,6 +495,7 @@ export default definePluginEntry({
         for (const timer of waiting.values()) clearTimeout(timer);
         waiting.clear();
         activities.close();
+        return released;
       },
     });
   },

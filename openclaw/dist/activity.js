@@ -1,6 +1,7 @@
 // Generic public lifecycle state only. Session keys and native IDs never leave this process.
 import { createHash } from "node:crypto";
 import { forwarderOrigin,             } from "./devices.js";
+import { stepKind,               } from "./steps.js";
 
 
 
@@ -28,10 +29,13 @@ export function parseActivities(value     )                                     
  * them, leaves the row `held`, and the chat's next turn (the helpers' announce) carries it on under
  * the same `id`. */
 /** `seenAt`: when this plugin first knew of the row's run, on its own clock (`startedAt` can be the
- * phone's). */
+ * phone's). `helped`: this plugin saw one of its helpers start or end. */
+/** `step`, `steps`, `stepAt`: the kind of its latest tool call, how many it has started, and when
+ * the latest did; `calls` the call ids already counted, as a call can show in two event streams. */
 
 /** `eligibleRun`: the run the app's `eligible` hint was sent with; it says nothing about the chat's
  * later runs. */
+/** `sentAt`: when the row's last event went out; `stepTimer` holds a step change until `stepGap` has passed since. */
 
 
 /** Long mode, by time alone: a run shows once it has worked `threshold` seconds and still works
@@ -40,8 +44,10 @@ export function parseActivities(value     )                                     
  * another device, a later delivery) isn't one they left running. A run already known to be long
  * (a helper, a plan) skips `threshold` and shows once it still works `quick` seconds after they
  * left, so one that ends as they leave gets no card. `grace`: how long a held row waits, after
- * its chat's last helper ends, for the announce turn. */
-const clock        = { now: () => Date.now() / 1000, later: setTimeout, cancel: clearTimeout, threshold: 60, settle: 15, quick: 5, window: 120, cap: 8 * 3600, grace: 60 };
+ * its chat's last helper ends, for the announce turn. `stepGap`: the least time between a row's
+ * events for a change of step alone, so a busy run keeps its card moving without spending the
+ * relay's per-device budget (60 a minute, every row together). */
+const clock        = { now: () => Date.now() / 1000, later: setTimeout, cancel: clearTimeout, threshold: 60, settle: 15, quick: 5, window: 120, cap: 8 * 3600, grace: 60, stepGap: 10 };
 
 export class Activities {
           targets = new Map                ();
@@ -54,7 +60,7 @@ export class Activities {
           away = new Map                ();
           closed = false;
           next              ;
-          post                                                   ;
+          post                                                                       ;
           time       ;
   constructor(next              , post = forwardActivity, time        = clock) { this.next = next; this.post = post; this.time = time; }
 
@@ -80,7 +86,7 @@ export class Activities {
         this.qualify(old);
         continue;
       }
-      const target         = { key, device, follow, announced: false, delivered: false, needsDelivered: false, queue: Promise.resolve() };
+      const target         = { key, device, follow, announced: false, queue: Promise.resolve() };
       this.targets.set(key, target);
       let run = this.runs.get(follow.sessionKey);
       if (!run && follow.currentRun) {
@@ -122,7 +128,7 @@ export class Activities {
       this.clear(target);
       if (target.announced) this.emit(target, "end", "stopped");
       target.run = run;
-      target.announced = target.delivered = target.needsDelivered = false;
+      target.announced = false;
       this.qualify(target);
     }
   }
@@ -144,6 +150,37 @@ export class Activities {
     if (!run || run.native !== id || run.ended) return;
     this.eligible(run);
   }
+  /** A tool call starting in one of the chat's turns: the rows following it say what kind of work
+   * it is, and count it. `call` is its id, counted once whichever stream names it. */
+  tool(session        , id        , name         , call          ) {
+    const run = this.runs.get(session), kind = stepKind(name);
+    if (!run || run.ended || !run.turns.has(id) || !kind) return;
+    if (typeof call === "string" && call) {
+      run.calls ??= new Set();
+      if (run.calls.has(call)) return;
+      run.calls.add(call);
+      if (run.calls.size > 256) run.calls.delete(run.calls.values().next().value );
+    }
+    run.step = kind;
+    run.steps = Math.min(999, (run.steps ?? 0) + 1);
+    // Never before the run's start, which the relay refuses: a start the phone seeded runs on its clock.
+    run.stepAt = Math.max(this.time.now(), run.startedAt);
+    for (const target of this.targets.values()) if (target.run === run && target.announced) this.stepChanged(target);
+  }
+  /** A step alone goes out once `stepGap` has passed since the row's last event, as its latest state then. */
+          stepChanged(target        ) {
+    if (target.stepTimer) return;
+    const run = target.run ;
+    const wait = (target.sentAt ?? 0) + this.time.stepGap - this.time.now();
+    const send = () => {
+      target.stepTimer = undefined;
+      if (this.targets.get(target.key) !== target || target.run !== run || !target.announced || run.ended) return;
+      this.emit(target, "update", run.pending.size ? "needsYou" : "working", true);
+    };
+    if (wait <= 0) return send();
+    target.stepTimer = this.time.later(send, wait * 1000);
+    target.stepTimer.unref?.();
+  }
           eligible(run     ) {
     run.eligible = true;
     for (const target of this.targets.values()) if (target.run === run) this.qualify(target);
@@ -164,6 +201,7 @@ export class Activities {
       if (helpers.ids.size < 999) helpers.ids.add(id);
       const run = this.runs.get(parent);
       if (run && !run.ended) {
+        run.helped = true;
         this.time.cancel(run.grace);
         this.eligible(run);
       }
@@ -173,10 +211,15 @@ export class Activities {
     if (helpers.ids.size) return;
     this.forgetHelpers(parent);
     const run = this.runs.get(parent);
-    if (!run?.held || run.ended) return;
-    // The announce turn usually starts within seconds; a helper that announces nothing ends the row.
+    if (!run || run.ended) return;
+    // A run followed after its helper started never saw that start.
+    run.helped = true;
+    if (run.held) this.awaitAnnounce(parent, run);
+  }
+  /** The announce turn usually starts within seconds; a helper that announces nothing ends the row. */
+          awaitAnnounce(session        , run     ) {
     this.time.cancel(run.grace);
-    run.grace = this.time.later(() => { if (this.runs.get(parent) === run && run.held) this.finish(parent, run, "replied"); }, this.time.grace * 1000);
+    run.grace = this.time.later(() => { if (this.runs.get(session) === run && run.held) this.finish(session, run, "replied"); }, this.time.grace * 1000);
     run.grace.unref?.();
   }
   /** A chat followed while only its helpers work, its turn ended before this follow (the app follows
@@ -189,9 +232,10 @@ export class Activities {
     this.runs.set(session, run);
     return run;
   }
-  async human(session                    , requestID        , resolved = false)                       {
-    const handled = new Set        ();
-    if (this.closed || !requestID) return handled;
+  /** A request waiting on the person, or answered: the rows following its chat say Needs you, or
+   * work again. The row only reflects it: every request still alerts as ever (`send` in index.ts). */
+  human(session                    , requestID        , resolved = false) {
+    if (this.closed || !requestID) return;
     const changed = new Set        ();
     if (resolved) {
       for (const [key, waits] of this.waits) if (waits.ids.delete(requestID)) {
@@ -221,16 +265,15 @@ export class Activities {
       if (!run || run.ended || !changed.has(target.follow.sessionKey)) continue;
       if (!target.announced) this.qualify(target);
       else this.emit(target, "update", run.pending.size ? "needsYou" : "working");
-      await target.queue;
-      if (target.delivered && target.needsDelivered && target.announced && run.pending.size) handled.add(target.device.id);
     }
-    return handled;
   }
   /** `yielded`: the turn handed off to its helpers, whose announce turn carries on. */
   end(session        , id        , phase                                  , yielded = false) {
     const run = this.runs.get(session);
     if (run?.native === id && !run.ended && phase === "replied" && (yielded || this.helpers.get(session)?.ids.size)) {
       run.held = true;
+      // Its helpers all ended before it yielded: the same minute as if the last had ended just now.
+      if (run.helped && !this.helpers.get(session)?.ids.size) this.awaitAnnounce(session, run);
       return;
     }
     if (!run || run.native === id) this.forgetWaits(session);
@@ -280,16 +323,22 @@ export class Activities {
     }, (this.time.cap - (this.time.now() - run.startedAt)) * 1000);
     target.cap.unref?.();
   }
-          emit(target        , event                        , phase                        ) {
+  /** Every event of a row goes out in order, through its queue: the relay drops one older than the
+   * last it took, so a later event overtaking an earlier one would lose it. `stepOnly`, an update
+   * that changes only the step, goes as one quick try (`forwardActivity`), so a slow relay holds
+   * the row's next Needs you or end behind it for seconds at most, and `stepGap` keeps one at most
+   * waiting. */
+          emit(target        , event                        , phase                        , stepOnly = false) {
     const run = target.run , device = target.device;
-    const message                = { v: 1, trackingID: target.follow.trackingID, runID: createHash("sha256").update(run.id).digest("hex"), seq: this.next(), event, startedAt: run.startedAt, phase, needsYou: phase === "needsYou" ? Math.min(999, run.pending.size) : 0, ...(event === "end" ? { endedAt: this.time.now() } : {}) };
+    // Every event says what the row is doing now, so a step held back for `stepGap` is never needed after it.
+    this.time.cancel(target.stepTimer);
+    target.stepTimer = undefined;
+    target.sentAt = this.time.now();
+    const step = event !== "end" && run.step && run.steps && run.stepAt !== undefined ? { step: run.step, steps: run.steps, stepAt: run.stepAt } : {};
+    const message                = { v: 1, trackingID: target.follow.trackingID, runID: createHash("sha256").update(run.id).digest("hex"), seq: this.next(), event, startedAt: run.startedAt, phase, needsYou: phase === "needsYou" ? Math.min(999, run.pending.size) : 0, ...(event === "end" ? { endedAt: Math.max(this.time.now(), run.startedAt) } : {}), ...step };
     target.queue = target.queue.catch(() => {}).then(async () => {
       if (this.closed) return;
-      const sent = await this.post(device, message).catch(() => false);
-      if (target.run === run) {
-        if (event === "start") target.delivered = sent;
-        target.needsDelivered = phase === "needsYou" && sent;
-      }
+      await this.post(device, message, stepOnly).catch(() => false);
     });
   }
           forgetWaits(session        ) {
@@ -299,7 +348,12 @@ export class Activities {
     waits.ids.clear();
     this.waits.delete(session);
   }
-          clear(target        ) { this.time.cancel(target.timer); this.time.cancel(target.cap); }
+          clear(target        ) {
+    this.time.cancel(target.timer);
+    this.time.cancel(target.cap);
+    this.time.cancel(target.stepTimer);
+    target.stepTimer = undefined;
+  }
           forgetHelpers(session        ) {
     const helpers = this.helpers.get(session);
     if (!helpers) return;
@@ -326,12 +380,21 @@ function hinted(follow                , run                 )                  {
   return (follow.currentRun ? run.turns.has(follow.currentRun.id) : run.held) ? run : undefined;
 }
 
-export async function forwardActivity(device        , event               )                   {
+/** `stepOnly`: an update that changes only the step, which the next step or phase change makes
+ * moot: one try with a short wait, since the row's later events queue behind it. */
+export async function forwardActivity(device        , event               , stepOnly = false)                   {
   // Never derive this route from a registration's arbitrary URL, and never retire ordinary tokens.
-  for (let attempt = 0; attempt < (event.event === "end" ? 3 : 2); attempt++) {
+  for (let attempt = 0; attempt < (stepOnly ? 1 : event.event === "end" ? 3 : 2); attempt++) {
     try {
-      const response = await fetch(`${forwarderOrigin()}/v1/activity/${encodeURIComponent(device.id)}`, { method: "POST", headers: { authorization: `Bearer ${device.token}`, "content-type": "application/json" }, body: JSON.stringify(event), redirect: "error", signal: AbortSignal.timeout(10_000) });
+      const response = await fetch(`${forwarderOrigin()}/v1/activity/${encodeURIComponent(device.id)}`, { method: "POST", headers: { authorization: `Bearer ${device.token}`, "content-type": "application/json" }, body: JSON.stringify(event), redirect: "error", signal: AbortSignal.timeout(stepOnly ? 3_000 : 10_000) });
       if (response.status === 502) continue;
+      // A relay older than the step fields refuses them: the same event without them still moves the card.
+      if (response.status === 400 && event.step !== undefined) {
+        const { step: _step, steps: _steps, stepAt: _stepAt, ...plain } = event;
+        event = plain;
+        attempt--;
+        continue;
+      }
       return response.status === 200;
     } catch { /* A bounded retry reuses exactly the same sequence. No sensitive logging. */ }
   }

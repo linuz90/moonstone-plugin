@@ -7,6 +7,38 @@ import time
 import uuid
 
 
+STEP_FIELDS = ("step", "steps", "stepAt")
+STEP_INTERVAL = 10
+STEP_KINDS = {
+    name: kind
+    for kind, names in {
+        "command": "exec bash shell terminal process execcommand executecode codeexecution",
+        "read": "read readfile filefetch pdf viewimage visionanalyze ls dirlist dirfetch",
+        "edit": "write edit multiedit applypatch patch writefile filewrite notebookedit",
+        "search": "websearch xsearch sessionssearch sessionsearch skillssearch deepresearch searchfiles grep glob find memorysearch",
+        "browse": "webfetch webextract",
+        "helper": "sessionsspawn subagents spawnagent delegatetask task",
+        "plan": "progresscard updateplan todowrite todo",
+    }.items()
+    for name in names.split()
+}
+
+
+def step_kind(name):
+    if not isinstance(name, str):
+        return None
+    name = name.lower()
+    parts = name.split("__", 2)
+    if len(parts) == 3 and parts[0] == "mcp" and parts[1]:
+        name = parts[2]
+    name = name.replace("_", "").replace("-", "")
+    if name in ("", "message"):
+        return None
+    if name.startswith("browser"):
+        return "browse"
+    return STEP_KINDS.get(name, "tool")
+
+
 def activity_registration(value):
     if value is None:
         return None
@@ -91,24 +123,28 @@ class Activities:
             for identity, (device, follow) in records.items():
                 if self.closed:
                     continue
-                target = self.targets.setdefault(identity, {"key": identity, "device": device, "follow": follow, "run": None, "announced": False, "delivered": False, "needs_delivered": False, "needs_seq": None, "timers": []})
+                target = self.targets.setdefault(identity, {"key": identity, "device": device, "follow": follow, "run": None, "announced": False, "timers": []})
                 target["device"] = device
                 target["follow"] = follow
                 run = self.runs.get(follow["sessionKey"])
-                seed = follow.get("currentRun")
+                # The dashboard stream and the lifecycle hooks use different turn IDs.
+                # See "What could break between Hermes releases" in README.md.
+                seed = follow.get("currentRun") if follow["mode"] == "manual" else None
                 if seed and (run is None or (run["ended"] and run["id"] != seed["id"] and seed["startedAt"] >= run["startedAt"])):
-                    run = self._run(**seed, session=follow["sessionKey"])
+                    run = self._run(**seed, session=follow["sessionKey"], seen=None)
                     self.runs[follow["sessionKey"]] = run
                 target["run"] = run
                 self._qualify(target)
             if any(not run["ended"] and self.now() - run["startedAt"] < self.cap for run in self.runs.values()):
                 self._watch()
 
-    def _run(self, id, startedAt, session):
-        # "seen": when this plugin first knew of the run, on its own clock ("startedAt" can be the phone's).
-        return {"id": id, "startedAt": startedAt, "seen": self.now(), "pending": self.waits.get(session, {}).get("ids", set()), "ended": False}
+    def _run(self, id, startedAt, session, *, seen):
+        # "seen": when the lifecycle hook arrived, on the plugin's clock.
+        return {"id": id, "startedAt": startedAt, "seen": seen,
+                "pending": self.waits.get(session, {}).get("ids", set()), "ended": False,
+                "stepFields": {}, "callIDs": set(), "taskID": ""}
 
-    def start(self, session, identity):
+    def start(self, session, identity, task_id=""):
         if not session or not identity:
             return
         if self.devices is None:
@@ -121,6 +157,13 @@ class Activities:
                 return
             previous = self.runs.get(session)
             if previous and previous["id"] == identity:
+                if task_id:
+                    previous["taskID"] = task_id
+                if previous["seen"] is None and not previous["ended"]:
+                    previous["seen"] = self.now()
+                    for target in self.targets.values():
+                        if target["run"] is previous:
+                            self._qualify(target)
                 return
             if previous:
                 self._forget_waits(session)
@@ -131,7 +174,9 @@ class Activities:
                     self.runs.pop(discard)
                 else:
                     return
-            run = self.runs[session] = self._run(identity, self.now(), session)
+            started_at = self.now()
+            run = self.runs[session] = self._run(identity, started_at, session, seen=started_at)
+            run["taskID"] = task_id
             self._watch()
             for target in self.targets.values():
                 if target["follow"]["sessionKey"] != session:
@@ -139,8 +184,53 @@ class Activities:
                 self._clear(target)
                 if target["announced"]:
                     self._emit(target, "end", "stopped")
-                target.update(run=run, announced=False, delivered=False, needs_delivered=False)
+                target.update(run=run, announced=False)
                 self._qualify(target)
+
+    def tool(self, session, identity, name, call_id, task_id=""):
+        kind = step_kind(name)
+        if kind is None:
+            return
+        with self.lock:
+            run = self.runs.get(session)
+            if run is None and task_id:
+                # Compression can rotate the session ID without changing the native turn or task.
+                matches = [active for active in self.runs.values()
+                           if not active["ended"] and active["id"] == identity and active["taskID"] == task_id]
+                if len(matches) == 1:
+                    run = matches[0]
+            now = self.now()
+            if not run or run["id"] != identity or run["ended"] or now - run["startedAt"] >= self.cap:
+                return
+            if call_id:
+                if call_id in run["callIDs"]:
+                    return
+                run["callIDs"].add(call_id)
+            fields = run["stepFields"]
+            # A seeded start can be ahead of the gateway clock by the phone's clock skew.
+            fields.update(step=kind, steps=min(999, fields.get("steps", 0) + 1), stepAt=max(now, run["startedAt"]))
+            for target in self.targets.values():
+                if target["run"] is run and target["announced"]:
+                    self._queue_step(target)
+
+    def _queue_step(self, target):
+        if "stepTimer" in target:
+            return
+        delay = target["lastEventAt"] + STEP_INTERVAL - self.now()
+        if delay <= 0:
+            self._emit_working_update(target, step_only=True)
+            return
+
+        def fire():
+            with self.lock:
+                if target.get("stepTimer") is not timer:
+                    return
+                self._emit_working_update(target, step_only=True)
+
+        timer = self.timer(delay, fire)
+        timer.daemon = True
+        target["stepTimer"] = timer
+        timer.start()
 
     def _watch(self):
         if self.refresh is not None or self.closed:
@@ -202,18 +292,9 @@ class Activities:
                 if not target["run"] or target["run"]["ended"] or target["follow"]["sessionKey"] not in changed:
                     continue
                 if target["announced"]:
-                    self._emit(target, "update", "needsYou" if target["run"]["pending"] else "working")
+                    self._emit_working_update(target)
                 else:
                     self._qualify(target)
-
-    def handles(self, device, alert):
-        with self.lock:
-            return alert["kind"] in ("approval", "question") and any(
-                        target["device"]["id"] == device["id"] and target["announced"]
-                        and target["delivered"] and target["needs_delivered"] and target["run"]["pending"]
-                        and (target["follow"]["sessionKey"] == alert.get("sessionKey")
-                             or (alert.get("approvalId") or alert.get("questionId") or "").removeprefix("hermes:") in target["run"]["pending"])
-                        for target in self.targets.values())
 
     def end(self, session, identity, phase):
         if self.devices is None:
@@ -233,6 +314,7 @@ class Activities:
             if run["ended"]:
                 return
             run["ended"] = True
+            run["callIDs"].clear()
             for target in self.targets.values():
                 if target["run"] is run:
                     self._clear(target)
@@ -263,7 +345,7 @@ class Activities:
         manual = follow["mode"] == "manual" and follow.get("currentRun", {}).get("id") == run["id"]
         if follow["mode"] == "manual" and not manual:
             return
-        if not manual and not follow["backgrounded"]:
+        if not manual and (run["seen"] is None or not follow["backgrounded"]):
             return
         if not manual:
             away_at = self.away.get(target["device"]["id"], self.now())
@@ -273,8 +355,8 @@ class Activities:
             if remaining > 0:
                 self._later(target, remaining, lambda: self._qualify(target))
                 return
-        target["announced"] = True
         self._emit(target, "start", "needsYou" if run["pending"] else "working")
+        target["announced"] = True
         def cap():
             if target["announced"]:
                 self._emit(target, "end", "stillWorking")
@@ -282,24 +364,27 @@ class Activities:
                 self._clear(target)
         self._later(target, self.cap - age, cap)
 
-    def _emit(self, target, event, phase):
+    def _emit_working_update(self, target, step_only=False):
+        self._emit(target, "update", "needsYou" if target["run"]["pending"] else "working", step_only)
+
+    def _emit(self, target, event, phase, step_only=False):
+        self._cancel_step(target)
         run, device = target["run"], target["device"]
         message = {"v": 1, "trackingID": target["follow"]["trackingID"],
                    "runID": hashlib.sha256(run["id"].encode()).hexdigest(), "seq": self.devices.next_seq(),
                    "event": event, "startedAt": run["startedAt"], "phase": phase,
                    "needsYou": min(999, len(run["pending"])) if phase == "needsYou" else 0}
         if event == "end":
-            message["endedAt"] = self.now()
-        target["needs_delivered"] = False
-        target["needs_seq"] = message["seq"]
-        def delivered(ok):
-            with self.lock:
-                if target["run"] is run:
-                    if event == "start":
-                        target["delivered"] = ok
-                    if target["needs_seq"] == message["seq"]:
-                        target["needs_delivered"] = phase == "needsYou" and ok
-        self.delivery.submit_activity(device, message, delivered)
+            # Never before the start, which the relay refuses: a start the phone seeded runs on its clock.
+            message["endedAt"] = max(self.now(), run["startedAt"])
+        else:
+            message.update(run["stepFields"])
+        target["lastEventAt"] = self.now()
+        if step_only:
+            # A step alone waits behind alerts and phase changes, never takes their room.
+            self.delivery.submit_activity(device, message, step_only=True)
+        else:
+            self.delivery.submit_activity(device, message)
 
     def _forget_waits(self, session):
         waits = self.waits.pop(session, None)
@@ -308,7 +393,13 @@ class Activities:
             waits["ids"].clear()
 
     @staticmethod
-    def _clear(target):
+    def _cancel_step(target):
+        timer = target.pop("stepTimer", None)
+        if timer is not None:
+            timer.cancel()
+
+    def _clear(self, target):
+        self._cancel_step(target)
         for timer in target["timers"]:
             timer.cancel()
         target["timers"].clear()

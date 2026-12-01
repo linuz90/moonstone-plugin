@@ -1,7 +1,7 @@
 {
   "name": "moonstone",
   "label": "Moonstone",
-  "version": "0.7.0",
+  "version": "0.10.1",
   "tab": { "hidden": true },
   "api": "plugin_api.py"
 }

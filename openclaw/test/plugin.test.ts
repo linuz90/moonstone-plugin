@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { createDecipheriv, createECDH, hkdfSync, randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { linkSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canRegister, forwarderOrigin, maxMuted, parseDevice, Sequence } from "../devices.ts";
-import { approvalMessage, automationPostMessage, failedJobMessage, injectedMessage, inUseElsewhere, questionMessage, replyMessage, requestHoldMs, forDevice, whileInUseElsewhere } from "../route.ts";
+import { canRegister, DeviceFile, forwarderOrigin, maxMuted, parseDevice, Sequence } from "../devices.ts";
+import { approvalMessage, automationPostMessage, failedJobMessage, injectedMessage, inUseElsewhere, questionMessage, replyMessage, requestHoldMs, forDevice, RunsInChat, shouldSendRequest, whileInUseElsewhere } from "../route.ts";
 import { fit, PADDED_LENGTH, seal } from "../seal.ts";
 
 // An independent opener, written from RFC 8291, so the test doesn't check seal.ts against itself.
@@ -103,6 +103,19 @@ test("an automation's post into a chat routes like a reply, and other transcript
   assert.equal(automationPostMessage(post("agent:juno:ios-native-1", { openclawAutomation: undefined })), null);
   assert.equal(automationPostMessage(post("agent:juno:ios-native-1", { role: "user" })), null);
   assert.equal(automationPostMessage({ target: { sessionKey: "agent:juno:ios-native-1" } }), null);
+  // A run started inside the chat: the copy of its result sends nothing once a reply there went out,
+  // and stands in for a run whose end said nothing.
+  const runs = new RunsInChat(), run = "cron:j1:1796031000005", copy = { openclawAutomation: { kind: "cron", jobId: "j1", runId: run } };
+  const prompt = (sourceTool: string) => ({ target: { sessionKey: "agent:juno:ios-native-1" }, message: { role: "user", provenance: { kind: "internal_system", sourceTool, jobId: "j1", runId: run } } });
+  runs.heard(prompt("cron_execution"));
+  assert.equal(automationPostMessage(post("agent:juno:ios-native-1", copy), runs)?.kind, "reply");
+  runs.replied("agent:juno:ios-native-1");
+  assert.equal(automationPostMessage(post("agent:juno:ios-native-1", copy), runs), null);
+  assert.equal(automationPostMessage(post("agent:juno:ios-native-2", copy), runs)?.kind, "reply");
+  assert.equal(automationPostMessage(post("agent:juno:ios-native-1", { openclawAutomation: { ...copy.openclawAutomation, runId: "cron:j1:2" } }), runs)?.kind, "reply");
+  const repair = new RunsInChat();
+  repair.heard(prompt("cron_failure_repair")); repair.replied("agent:juno:ios-native-1");
+  assert.equal(automationPostMessage(post("agent:juno:ios-native-1", copy), repair)?.kind, "reply");
 });
 
 test("a message posted with chat.inject routes like a reply, and the gateway's other injected rows send nothing", () => {
@@ -125,7 +138,7 @@ test("a message posted with chat.inject routes like a reply, and the gateway's o
   assert.equal(injectedMessage(injected("agent:juno:ios-native-1", { role: "user" })), null);
 });
 
-test("approvals and questions alert from any session, answered ones send nothing", () => {
+test("approval and question events keep their request text, answered ones send nothing", () => {
   const exec = approvalMessage("exec.approval.requested", { id: "a1", request: { command: "echo hi", sessionKey: "agent:juno:telegram:direct:1", agentId: "juno" } });
   assert.deepEqual(exec, { v: 2, kind: "approval", approvalId: "a1", body: "echo hi", sessionKey: "agent:juno:telegram:direct:1", agentId: "juno" });
   assert.equal(approvalMessage("plugin.approval.requested", { id: "plugin:1", request: { description: "Post to #beta" } })?.body, "Post to #beta");
@@ -136,6 +149,48 @@ test("approvals and questions alert from any session, answered ones send nothing
   assert.equal(approvalMessage("openclaw.approval.resolved", { id: "system-agent:1" }), null);
   assert.equal(questionMessage("question.requested", { id: "ask_1", questions: [{ question: "Blue or green?" }], sessionKey: "agent:juno:main", agentId: "juno" })?.body, "Blue or green?");
   assert.equal(questionMessage("question.resolved", { id: "ask_1" }), null);
+});
+
+test("approvals identify their turn's channel across all three kinds", () => {
+  const sessionKey = "agent:juno:telegram:group:-123";
+  for (const kind of ["exec", "plugin", "openclaw"]) {
+    const approval = (source: Record<string, unknown> = {}) =>
+      approvalMessage(`${kind}.approval.requested`, { id: "a1", request: { sessionKey, ...source } });
+    assert.equal(approval({ turnSourceChannel: " Telegram ", cronExecutionSource: null })?.askedIn, "telegram");
+    assert.equal(approval({ turnSourceChannel: "linear" })?.askedIn, "linear");
+    for (const turnSourceChannel of [undefined, " ", "webchat", "heartbeat", "cron", "webhook", "voice", "sessions_send", "internal", "cli", "tui", "node"]) {
+      assert.equal(approval({ turnSourceChannel })?.askedIn, undefined, turnSourceChannel);
+    }
+    assert.equal(approval({ turnSourceChannel: "telegram", cronExecutionSource: { jobId: "j1" } })?.askedIn, undefined);
+    assert.equal(approval({ turnSourceChannel: "telegram", sessionKey: "agent:juno:cron:job:run:1" })?.askedIn, undefined);
+    assert.equal(approval({ turnSourceChannel: "telegram", sessionKey: "agent:juno:subagent:helper" })?.askedIn, "telegram");
+  }
+});
+
+test("questions identify a channel conversation by the session key", () => {
+  const question = (sessionKey: string) => questionMessage("question.requested", { id: "q1", sessionKey });
+  for (const key of ["telegram:direct:12", "telegram:bot:direct:12", "telegram:group:-123:topic:2", "telegram:channel:1:thread:3"]) {
+    assert.equal(question(`agent:juno:${key}`)?.askedIn, "telegram", key);
+  }
+  for (const key of ["main", "direct:12", "ios-native-one:group:1", "webchat:direct:12", "dashboard:group:1", "cron:group:1", "subagent:group:1", "acp:group:1", "hook:group:1", "telegram:group", "telegram:bot:direct:"]) {
+    assert.equal(question(`agent:juno:${key}`)?.askedIn, undefined, key);
+  }
+});
+
+test("only switched-off devices that don't follow the exact channel session skip its requests", () => {
+  const sessionKey = "agent:juno:telegram:group:-123";
+  const approval = approvalMessage("exec.approval.requested", { id: "a1", request: { sessionKey, turnSourceChannel: "telegram" } })!;
+  const question = questionMessage("question.requested", { id: "q1", sessionKey })!;
+  for (const request of [approval, question]) {
+    assert.equal(shouldSendRequest(request, { otherChannels: false }), false);
+    assert.equal(shouldSendRequest(request, { otherChannels: false, followed: [`${sessionKey}:topic:1`] }), false);
+    assert.equal(shouldSendRequest(request, { otherChannels: false, followed: [sessionKey] }), true);
+    assert.equal(shouldSendRequest(request, { otherChannels: true }), true);
+    assert.equal(shouldSendRequest(request, {}), true);
+    assert.equal(shouldSendRequest({ ...request, askedIn: undefined }, { otherChannels: false }), true);
+    assert.equal(shouldSendRequest({ ...request, sessionKey: undefined }, { otherChannels: false, followed: [sessionKey] }), false);
+    assert.equal(shouldSendRequest({ ...request, test: "n" }, { otherChannels: false }), true);
+  }
 });
 
 test("only a failed job alerts", () => {
@@ -159,6 +214,26 @@ test("a device is checked before it's stored", () => {
   assert.equal(parseDevice({ ...good, p256dh: "short" }), null);
   assert.equal(parseDevice({ ...good, auth: "short" }), null);
   assert.equal(parseDevice(null), null);
+});
+
+test("the device file is replaced whole, owner-only, so a crash mid-write never loses every device", () => {
+  const folder = mkdtempSync(join(tmpdir(), "moonstone-devices-"));
+  try {
+    const { p256dh, authText } = keys();
+    const path = join(folder, "devices.json");
+    writeFileSync(path, "[]", { mode: 0o644 });
+    // A second name for the old file: rewriting in place would change it too.
+    linkSync(path, join(folder, "before.json"));
+    const file = new DeviceFile(path);
+    file.add(parseDevice({ id: "abc", forwarder: `${forwarderOrigin()}/v1/forward/abc`, token: "t", p256dh, auth: authText })!);
+    assert.equal(readFileSync(join(folder, "before.json"), "utf8"), "[]");
+    assert.deepEqual(file.list().map((d) => d.id), ["abc"]);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.equal(file.remove("abc"), true);
+    assert.deepEqual(file.list(), []);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(folder).sort(), ["before.json", "devices.json"]);
+  } finally { rmSync(folder, { recursive: true }); }
 });
 
 test("a reply in a chat the device muted goes out silent; what waits on the person still alerts", () => {
@@ -251,6 +326,26 @@ test("a device's muted chats are checked before they're stored", () => {
   for (const muted of [[], { "juno:1": 0 }, { "agent:juno:1": -1 }, { "agent:juno:1": "0" },
                        Object.fromEntries(Array.from({ length: maxMuted + 1 }, (_, i) => [`agent:juno:${i}`, 0]))]) {
     assert.equal(parseDevice({ ...good, muted }), null, JSON.stringify(muted).slice(0, 40));
+  }
+});
+
+test("a device's channel request preference and followed session keys are checked before storage", () => {
+  const { p256dh, authText } = keys();
+  const good = { id: "abc_-1", forwarder: `${forwarderOrigin()}/v1/forward/abc_-1`, token: "t", p256dh, auth: authText };
+  const followed = Array.from({ length: 256 }, (_, i) => `agent:juno:telegram:group:${i}`.padEnd(512, "x"));
+  const stored = parseDevice({ ...good, otherChannels: false, followed });
+  assert.equal(stored?.otherChannels, false);
+  assert.deepEqual(stored?.followed, followed);
+  assert.equal(parseDevice({ ...good, otherChannels: true })?.otherChannels, true);
+  assert.equal(parseDevice(good)?.otherChannels, undefined);
+  for (const empty of [null, [], undefined]) {
+    assert.equal(parseDevice({ ...good, followed: empty })?.followed, undefined);
+  }
+  for (const invalid of [{}, ["juno:1"], [123], [null], [`${followed[0]}x`], [...followed, "agent:juno:one"]]) {
+    assert.equal(parseDevice({ ...good, followed: invalid }), null);
+  }
+  for (const invalid of [null, 0, "false"]) {
+    assert.equal(parseDevice({ ...good, otherChannels: invalid }), null);
   }
 });
 

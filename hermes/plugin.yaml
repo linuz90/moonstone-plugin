@@ -1,6 +1,12 @@
 name: moonstone
-version: 0.7.0
-description: Device-sealed notifications for Moonstone, with no plaintext sent to the forwarder.
+version: 0.10.1
+description: Device-sealed notifications for Moonstone, with no plaintext sent to the forwarder, and calls on your ChatGPT or Grok plan.
 manifest_version: 2
 api_version: 1
 license: MIT
+# Calls: Hermes mints each call's short-lived secret on these sign-ins and attaches the token itself
+# (hermes_cli/plugin_provider_requests.py), so the plugin never holds it. A Hermes whose helper
+# doesn't sign for xai-oauth yet only lists it.
+requires_auth:
+  - openai-codex
+  - xai-oauth

@@ -20,6 +20,9 @@
 
 
 
+/** The turn's source is read on the gateway and dropped before sealing. */
+
+
 /** Topics of the app's own: ones it creates, and ones an agent opens from them. */
 const APP_TOPIC = /^(?:ios-native-|dashboard:)/u;
 /** Sessions nobody follows as a conversation: an agent's main session, heartbeats, jobs, helpers. */
@@ -37,13 +40,45 @@ export function replyMessage(event                                              
 }
 
 /** A scheduled task's result committed into a chat, from `onSessionTranscriptUpdate`: an assistant
- * message carrying `openclawAutomation`. The job's run ends in its own `cron:` session, which
- * `replyMessage` skips, so this is the only word that the chat has something new. The marker isn't
- * a promise of OpenClaw's: README.md, "What could break between OpenClaw releases". */
-export function automationPostMessage(update                                                                       )                 {
+ * message carrying `openclawAutomation`. A job run in its own `cron:` session ends there, which
+ * `replyMessage` skips, so this is the only word that the chat has something new. A job run inside
+ * the chat usually said so as it ended: then the copy OpenClaw commits from 2026.11.10 sends nothing
+ * (`RunsInChat`). Neither marker is a promise of OpenClaw's: README.md, "What could break between
+ * OpenClaw releases". */
+export function automationPostMessage(update                                                                       , runs             )                 {
   const message = update.message;
   if (message?.role !== "assistant" || !message.openclawAutomation || !update.target?.sessionKey) return null;
+  if (runs?.repeats(update)) return null;
   return routeReply(update.target.sessionKey, update.target.agentId, textOf(message));
+}
+
+/** Runs a scheduled task starts inside a chat (`sessionTarget: session:<key>`), from their prompt rows
+ * as `onSessionTranscriptUpdate` publishes them (`provenance.sourceTool: cron_execution`). From
+ * 2026.11.10 OpenClaw copies such a run's result into the chat after its end, as an automation post
+ * naming the run in `openclawAutomation.runId`, and hides the run's own reply. Once a reply in that
+ * chat has gone out, the copy repeats it; a run whose end said nothing (a result of files alone)
+ * still has its copy. Keeps the latest 500. */
+export class RunsInChat {
+          runs = new Map                                                  ();
+
+  /** Any transcript update: notes the prompt row of a run starting inside a chat. */
+  heard(update                                                     ) {
+    const message = update.message, sessionKey = update.target?.sessionKey, runId = message?.provenance?.runId;
+    if (message?.role !== "user" || message.provenance?.sourceTool !== "cron_execution" || !sessionKey || typeof runId !== "string") return;
+    this.runs.set(`${sessionKey}\n${runId}`, { sessionKey, replied: false });
+    if (this.runs.size > 500) this.runs.delete(this.runs.keys().next().value );
+  }
+
+  /** A reply that went out for `sessionKey`, as an alert or a refresh. */
+  replied(sessionKey        ) {
+    for (const run of this.runs.values()) if (run.sessionKey === sessionKey) run.replied = true;
+  }
+
+  /** Whether an automation post is the copy of a run's result whose reply already went out. */
+  repeats(update                                                     )          {
+    const runId = update.message?.openclawAutomation?.runId;
+    return typeof runId === "string" && this.runs.get(`${update.target?.sessionKey}\n${runId}`)?.replied === true;
+  }
 }
 
 /** A message posted into a chat with `chat.inject`, such as a script telling the person a job is
@@ -85,8 +120,34 @@ function pluginApprovalText(request                     )                     {
   return parts.length ? parts.join("\n") : undefined;
 }
 
-/** `exec.approval.requested` and `plugin.approval.requested`. Answered ones send nothing. */
-export function approvalMessage(event        , payload                     )                 {
+const INTERNAL_CHANNELS = new Set(["webchat", "heartbeat", "cron", "webhook", "voice", "sessions_send", "internal", "cli", "tui", "node"]);
+const NON_CHANNEL_SESSIONS = new Set(["subagent", "acp", "hook", "dashboard"]);
+const PEER_KINDS = new Set(["direct", "group", "channel"]);
+
+// Approval source fields and question conversation keys come from OpenClaw's own routing.
+// See README.md, "What could break between OpenClaw releases".
+function approvalChannel(request                     )                     {
+  if (request.cronExecutionSource != null || /^(?:agent:[^:]+:)?cron:/u.test(request.sessionKey ?? "")) return undefined;
+  return openClawChannel(request.turnSourceChannel);
+}
+
+function openClawChannel(value         )                     {
+  const channel = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return channel && !INTERNAL_CHANNELS.has(channel) ? channel : undefined;
+}
+
+function questionChannel(sessionKey         )                     {
+  if (typeof sessionKey !== "string") return undefined;
+  const [scope, agent, source, kindOrAccount, peerOrKind, accountPeer] = sessionKey.split(":");
+  const channel = openClawChannel(source);
+  if (scope !== "agent" || !agent || !channel || NON_CHANNEL_SESSIONS.has(channel) || channel.startsWith("ios-native-")) return undefined;
+  const withoutAccount = PEER_KINDS.has(kindOrAccount) && !!peerOrKind;
+  const withAccount = !!kindOrAccount && PEER_KINDS.has(peerOrKind) && !!accountPeer;
+  return withoutAccount || withAccount ? channel : undefined;
+}
+
+/** The three kinds of approval request. Answered ones send nothing. */
+export function approvalMessage(event        , payload                     )                       {
   if (event !== "exec.approval.requested" && event !== "plugin.approval.requested" && event !== "openclaw.approval.requested") return null;
   const request = payload.request ?? {};
   // The real command, not a preview: the app offers Allow only if this is exactly what's pending.
@@ -94,13 +155,15 @@ export function approvalMessage(event        , payload                     )    
   const body = event === "exec.approval.requested" ? request.command
     : event === "openclaw.approval.requested" ? request.description ?? request.command
     : pluginApprovalText(request);
-  return { v: 2, kind: "approval", approvalId: payload.id, body, sessionKey: request.sessionKey ?? undefined, agentId: request.agentId ?? undefined };
+  const askedIn = approvalChannel(request);
+  return { v: 2, kind: "approval", approvalId: payload.id, body, sessionKey: request.sessionKey ?? undefined, agentId: request.agentId ?? undefined, ...(askedIn ? { askedIn } : {}) };
 }
 
 /** `question.requested`. Several questions in one request alert as the first. */
-export function questionMessage(event        , payload                     )                 {
+export function questionMessage(event        , payload                     )                       {
   if (event !== "question.requested") return null;
-  return { v: 2, kind: "question", questionId: payload.id, body: payload.questions?.[0]?.question, sessionKey: payload.sessionKey, agentId: payload.agentId };
+  const askedIn = questionChannel(payload.sessionKey);
+  return { v: 2, kind: "question", questionId: payload.id, body: payload.questions?.[0]?.question, sessionKey: payload.sessionKey, agentId: payload.agentId, ...(askedIn ? { askedIn } : {}) };
 }
 
 /** The `cron_changed` hook: a scheduled task that finished with an error. Its agent, so the alert
@@ -179,10 +242,16 @@ export function requestHoldMs(expiresAtMs                    , now = Date.now())
   return Math.min(REQUEST_HOLD_MS, Math.floor(left / 3));
 }
 
+/** Only a device that opted out skips a channel's request. Match the request's own session key,
+ * including for a helper that inherited its parent's channel (PROTOCOL.md, Requests from other channels). */
+export function shouldSendRequest(message               , device                                                  )          {
+  if (!message.askedIn || message.test || device.otherChannels !== false) return true;
+  return !!message.sessionKey && device.followed?.includes(message.sessionKey) === true;
+}
+
 /** What one device gets: a reply in a chat it muted goes out as a silent refresh, so its app still
- * reads the reply and marks the chat unread without a sound or a banner. Approvals, questions and
- * failed tasks alert as ever, since they wait on the person. `muted` maps a session key to when its
- * mute ends, in epoch ms, or 0 for until unmuted. */
+ * reads the reply and marks the chat unread without a sound or a banner. `muted` maps a session key
+ * to when its mute ends, in epoch ms, or 0 for until unmuted. */
 export function forDevice(message         , muted                                    , now = Date.now())          {
   if (message.kind !== "reply" || !message.sessionKey || !muted || message.test) return message;
   const host = hostKey(message.sessionKey);

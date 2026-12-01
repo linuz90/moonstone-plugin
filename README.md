@@ -23,9 +23,9 @@ flowchart LR
 
 **Apple and our server still know when to wake your device.** They see that a notification is on its way, and whether it's an alert or a quiet background refresh. Never what it says.
 
-**The plugin runs inside your gateway.** It sees your alerts. On OpenClaw it also routes device tools to the app, which checks sharing and per-agent permissions. The plugin also answers the app's Credentials page: which settings use each stored secret, the 1Password plugin's rules, and the names of what your gateway's 1Password service account can read, which it lists with 1Password's own `op` (so 1Password sees that request). It never reads a value ([`openclaw/credentials.ts`](openclaw/credentials.ts)). On both it gives agents `moonstone_guide`, which returns [`guide.md`](guide.md): what people can do with their agent in Moonstone, read from the plugin itself, with no request anywhere. It has no dependencies of its own, so you can read it.
+**The plugin runs inside your gateway.** It sees your alerts. On OpenClaw it also routes device tools to the app, which checks sharing and per-agent permissions. The plugin also answers the app's Credentials page: which settings use each stored secret, the 1Password plugin's rules, and the names of what your gateway's 1Password service account can read, which it lists with 1Password's own `op` (so 1Password sees that request). It never reads a value ([`openclaw/credentials.ts`](openclaw/credentials.ts)). On OpenClaw it also makes the drags you do in your agent's browser from the app (a slider or puzzle CAPTCHA, a press-and-hold check), which OpenClaw's own input can't yet: only for the gateway's owner, only while someone holds that browser's control, and only into a tab OpenClaw itself lists, over that browser's debugging port on the gateway's own machine ([`openclaw/browser-pointer.ts`](openclaw/browser-pointer.ts)). On both it gives agents `moonstone_guide`, which returns [`guide.md`](guide.md): what people can do with their agent in Moonstone, read from the plugin itself, with no request anywhere. It has no dependencies of its own, so you can read it.
 
-**It's for a gateway with one owner.** Every device registered with the plugin gets every alert.
+**It's for a gateway with one owner.** Every device registered with the plugin can receive alerts for any agent on the gateway.
 
 More on what it does and doesn't guard against: [`SECURITY.md`](SECURITY.md).
 
@@ -48,7 +48,7 @@ The exact message format, what the forwarder does with it and how it answers are
 ### OpenClaw
 
 ```sh
-openclaw plugins install git:linuz90/moonstone-plugin#v0.6.1 --force --accept-capabilities
+openclaw plugins install git:linuz90/moonstone-plugin#v0.9.1 --force --accept-capabilities
 openclaw plugins enable moonstone
 ```
 

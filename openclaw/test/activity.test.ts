@@ -8,6 +8,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { pathToFileURL } from "node:url";
 import { Activities, forwardActivity, parseActivities, parseActivity, type ActivityEvent } from "../activity.ts";
 import { DeviceFile, parseDevice, type Device } from "../devices.ts";
+import { stepKind } from "../steps.ts";
 
 const trackingID = "7b34eddb-598a-41e0-946e-fd7d0090a124";
 function device(overrides = {}): Device {
@@ -18,7 +19,7 @@ function device(overrides = {}): Device {
 function fixture(timing: { threshold?: number; settle?: number; quick?: number; window?: number } = {}) {
   let now = 1000, seq = 0;
   const scheduled = new Set<any>(), sent: ActivityEvent[] = [];
-  const time = { now: () => now, threshold: 20, settle: 0, quick: 0, window: Infinity, ...timing, cap: 8 * 3600, grace: 60,
+  const time = { now: () => now, threshold: 20, settle: 0, quick: 0, window: Infinity, ...timing, cap: 8 * 3600, grace: 60, stepGap: 10,
     later: ((fn: () => void, delay: number) => { const token = { fn, due: now + delay / 1000, unref() {} }; scheduled.add(token); return token; }) as any,
     cancel: ((token: any) => scheduled.delete(token)) as any };
   const activities = new Activities(() => ++seq, async (_, e) => { sent.push(e); return true; }, time);
@@ -122,10 +123,10 @@ test("a run starting long after the person left takes no row until they come bac
 test("manual targets only the seeded run; wait counts resume and terminal state cannot resurrect", async () => {
   const f = fixture(), d = device({ mode: "manual", backgrounded: false, currentRun: { id: "native", startedAt: 1000 } });
   f.activities.register(d); await f.tick(); assert.equal(f.sent[0].event, "start");
-  assert.ok((await f.activities.human(d.activities![0].sessionKey, "approval:1")).has(d.id));
-  await f.activities.human(d.activities![0].sessionKey, "question:2"); assert.equal(f.sent.at(-1)?.needsYou, 2);
-  await f.activities.human(undefined, "approval:1", true); assert.equal(f.sent.at(-1)?.needsYou, 1);
-  await f.activities.human(undefined, "question:2", true); assert.equal(f.sent.at(-1)?.phase, "working");
+  f.activities.human(d.activities![0].sessionKey, "approval:1"); await f.tick(); assert.equal(f.sent.at(-1)?.phase, "needsYou");
+  f.activities.human(d.activities![0].sessionKey, "question:2"); await f.tick(); assert.equal(f.sent.at(-1)?.needsYou, 2);
+  f.activities.human(undefined, "approval:1", true); await f.tick(); assert.equal(f.sent.at(-1)?.needsYou, 1);
+  f.activities.human(undefined, "question:2", true); await f.tick(); assert.equal(f.sent.at(-1)?.phase, "working");
   f.activities.end(d.activities![0].sessionKey, "native", "stopped"); await f.tick(); const count = f.sent.length;
   f.activities.start(d.activities![0].sessionKey, "native"); await f.tick(); assert.equal(f.sent.length, count);
   f.activities.start(d.activities![0].sessionKey, "next"); await f.tick(30); assert.equal(f.sent.length, count); f.activities.close(); assert.equal(f.scheduled.size, 0);
@@ -133,17 +134,17 @@ test("manual targets only the seeded run; wait counts resume and terminal state 
 
 test("pre-follow waits seed Needs you, survive target replacement, resolve and expire", async () => {
   const f = fixture(), key = device().activities![0].sessionKey;
-  await f.activities.human(key, "before-follow");
+  f.activities.human(key, "before-follow"); await f.tick();
   const d = device({ mode: "manual", backgrounded: false, currentRun: { id: "native", startedAt: 1000 } });
   f.activities.register(d); await f.tick(); assert.equal(f.sent[0].phase, "needsYou"); assert.equal(f.sent[0].needsYou, 1);
   f.activities.register({ ...d, activities: [{ ...d.activities![0], trackingID: "8b34eddb-598a-41e0-946e-fd7d0090a124" }] });
   await f.tick(); assert.equal(f.sent.at(-1)?.phase, "needsYou");
-  await f.activities.human(undefined, "before-follow", true); assert.equal(f.sent.at(-1)?.phase, "working");
+  f.activities.human(undefined, "before-follow", true); await f.tick(); assert.equal(f.sent.at(-1)?.phase, "working");
   f.activities.remove(d.id);
-  await f.activities.human(key, "terminal-before-follow"); f.activities.end(key, "native", "stopped");
+  f.activities.human(key, "terminal-before-follow"); await f.tick(); f.activities.end(key, "native", "stopped");
   f.activities.register(d); await f.tick(); assert.equal(f.sent.at(-1)?.phase, "working");
   f.activities.remove(d.id);
-  await f.activities.human(key, "expires-before-follow"); await f.tick(8 * 3600 + 1);
+  f.activities.human(key, "expires-before-follow"); await f.tick(); await f.tick(8 * 3600 + 1);
   f.activities.register(device({ mode: "manual", currentRun: { id: "fresh", startedAt: 1000 + 8 * 3600 + 1 } })); await f.tick(); assert.equal(f.sent.at(-1)?.phase, "working");
   f.activities.close(); assert.equal(f.scheduled.size, 0);
 });
@@ -236,18 +237,36 @@ test("actual plugin registration and lifecycle hooks handle silent, abort, error
     await hinted("abort", { phase: "start" }); await fire("abort", { phase: "end", aborted: true }); assert.equal(posts.at(-1).body.phase, "stopped");
     await hinted("error", { phase: "start" }); await fire("error", { phase: "error" }); assert.equal(posts.at(-1).body.phase, "failed");
     await hinted("wait", { phase: "start" }); observers[0].onEvent({ event: "exec.approval.requested", payload: { id: "a", request: { sessionKey: d.activities![0].sessionKey, command: "private" } } }); await new Promise(setImmediate);
-    assert.equal(posts.at(-1).body.phase, "needsYou"); assert.equal(posts.filter(p => p.body.sealed).length, 0);
+    // The row says Needs you, and the ask alerts all the same: a row is no notification, and the
+    // relay taking its update doesn't mean the card is on screen (DEV-282).
+    assert.ok(posts.some(p => p.body.phase === "needsYou"));
+    assert.equal(posts.filter(p => p.body.sealed).length, 1, "an ask alerts while its chat's row shows it");
     observers[0].onEvent({ event: "exec.approval.resolved", payload: { id: "a" } }); await new Promise(setImmediate); assert.equal(posts.at(-1).body.phase, "working");
+    observers[1].onEvent({ event: "question.requested", payload: { id: "q", sessionKey: d.activities![0].sessionKey, questions: [{ question: "private" }] } }); await new Promise(setImmediate);
+    assert.equal(posts.filter(p => p.body.sealed).length, 2, "a question alerts while its chat's row shows it");
+    observers[1].onEvent({ event: "question.resolved", payload: { id: "q" } }); await new Promise(setImmediate);
     const normal = posts.filter(p => p.body.sealed).length;
-    globalThis.fetch = (async (url, options) => { const body = JSON.parse(options!.body as string); posts.push({ url, body }); return new Response(null, { status: body.phase === "needsYou" ? 502 : 200 }); }) as any;
-    observers[0].onEvent({ event: "exec.approval.requested", payload: { id: "failed-update", request: { sessionKey: d.activities![0].sessionKey, command: "private" } } }); await new Promise(setImmediate);
-    assert.equal(posts.filter(p => p.body.sealed).length, normal + 1, "a failed Needs you update retains the ordinary alert");
     await fire("wait", { phase: "end", terminalReply: { disposition: "visible", text: "done" } });
-    assert.equal(posts.filter(p => p.body.sealed).length, normal + 2, "visible reply still alerts normally");
+    assert.equal(posts.filter(p => p.body.sealed).length, normal + 1, "visible reply still alerts normally");
     const post = { target: { agentId: "a", sessionId: "s", sessionKey: d.activities![0].sessionKey }, messageId: "post-1", message: { role: "assistant", content: [{ type: "text", text: "posted" }], openclawAutomation: {} } };
     transcript(post); transcript(post); await new Promise(setImmediate);
-    assert.equal(posts.filter(p => p.body.sealed).length, normal + 3, "an automation's post alerts once, however often its commit is published");
+    assert.equal(posts.filter(p => p.body.sealed).length, normal + 2, "an automation's post alerts once, however often its commit is published");
     assert.equal(posts.at(-1).body.kind, "alert");
+    // A job run inside the chat, as OpenClaw 2026.11.12 stored one: its prompt row names the run, its
+    // end alerts with the reply, and the copy of its result committed into that chat sends nothing more.
+    const chat = { agentId: "a", sessionId: "s", sessionKey: d.activities![0].sessionKey }, run = "cron:job-1:1796031000005";
+    transcript({ target: chat, messageId: "prompt-1", message: { role: "user", content: "check-in", display: false, provenance: { kind: "internal_system", sourceTool: "cron_execution", jobId: "job-1", runId: run } } });
+    await fire("in-chat-run", { phase: "end", terminalReply: { disposition: "visible", text: "done" } });
+    transcript({ target: chat, messageId: "copy-1", message: { role: "assistant", model: "automation-result", content: [{ type: "text", text: "done" }], excludeFromContext: true, openclawAutomation: { kind: "cron", jobId: "job-1", runId: run } } });
+    await new Promise(setImmediate);
+    assert.equal(posts.filter(p => p.body.sealed).length, normal + 3, "a job run inside the chat alerts once, for its reply");
+    // One whose end said nothing, its result a file alone: the copy is the alert.
+    const files = "cron:job-1:1796117400004";
+    transcript({ target: chat, messageId: "prompt-2", message: { role: "user", content: "check-in", display: false, provenance: { kind: "internal_system", sourceTool: "cron_execution", jobId: "job-1", runId: files } } });
+    await fire("in-chat-files", { phase: "end", terminalReply: { disposition: "silent" } });
+    transcript({ target: chat, messageId: "copy-2", message: { role: "assistant", model: "automation-result", content: [{ type: "text", text: "report.pdf" }], excludeFromContext: true, openclawAutomation: { kind: "cron", jobId: "job-1", runId: files } } });
+    await new Promise(setImmediate);
+    assert.equal(posts.filter(p => p.body.sealed).length, normal + 4, "a job run inside the chat that ended silently alerts with its copy");
     for (const post of posts) assert.ok(!JSON.stringify(post.body).includes("private"));
     call("unregister", { id: d.id });
     observers[0].onEvent({ event: "exec.approval.requested", payload: { id: "before-registration", request: { sessionKey: d.activities![0].sessionKey, command: "synthetic" } } }); await new Promise(setImmediate);
@@ -264,7 +283,7 @@ test("one device follows several chats, each its own row that starts and ends on
   f.activities.register({ ...d, activities: [first, second] });
   f.activities.start(first.sessionKey, "one"); f.activities.start(second.sessionKey, "two"); await f.tick(25);
   assert.deepEqual(f.sent.map(e => [e.trackingID, e.event]), [[first.trackingID, "start"], [second.trackingID, "start"]]);
-  assert.ok((await f.activities.human(second.sessionKey, "question:1")).has(d.id));
+  f.activities.human(second.sessionKey, "question:1"); await f.tick();
   assert.deepEqual([f.sent.at(-1)?.trackingID, f.sent.at(-1)?.phase], [second.trackingID, "needsYou"]);
   f.activities.end(first.sessionKey, "one", "replied"); await f.tick();
   assert.deepEqual([f.sent.at(-1)?.trackingID, f.sent.at(-1)?.phase], [first.trackingID, "replied"]);
@@ -532,4 +551,205 @@ test("a reply reaches a device silently while the person uses Moonstone on anoth
     } finally { nodeMock.timers.reset(); }
   } finally {
     service?.stop(); globalThis.fetch = original; delete (globalThis as any).__moonstoneActivityTest; rmSync(folder, { recursive: true }); }
+});
+
+test("a turn that yields after its last helper ended waits a minute for the announce turn, not eight hours", async () => {
+  const f = fixture(), d = device(), key = d.activities![0].sessionKey;
+  f.activities.register(d); f.activities.start(key, "parent");
+  f.activities.helper(key, "agent:a:subagent:quick", true); await f.tick();
+  assert.equal(f.sent.at(-1)?.event, "start");
+  f.activities.helper(key, "agent:a:subagent:quick", false); await f.tick(5);
+  f.activities.end(key, "parent", "replied", true); await f.tick(59);
+  assert.equal(f.sent.at(-1)?.event, "start", "the announce turn may still come");
+  await f.tick(1); assert.deepEqual([f.sent.at(-1)?.event, f.sent.at(-1)?.phase], ["end", "replied"]);
+
+  // An announce turn within that minute still carries the row on.
+  f.activities.start(key, "again"); f.activities.helper(key, "agent:a:subagent:again", true); await f.tick();
+  f.activities.helper(key, "agent:a:subagent:again", false); f.activities.end(key, "again", "replied", true); await f.tick(10);
+  f.activities.resume(key, "again-announce"); await f.tick(120);
+  assert.equal(f.sent.at(-1)?.event, "start");
+  f.activities.end(key, "again-announce", "replied"); await f.tick();
+  assert.deepEqual([f.sent.at(-1)?.event, f.sent.at(-1)?.phase, f.sent.at(-1)?.runID], ["end", "replied", createHash("sha256").update("again").digest("hex")]);
+  f.activities.close(); assert.equal(f.scheduled.size, 0);
+});
+
+test("a chat followed after its helper started still ends a minute after its last helper and its yield", async () => {
+  const f = fixture(), d = device({ eligible: true, currentRun: { id: "parent", startedAt: 1000 } }), key = d.activities![0].sessionKey;
+  f.activities.start(key, "parent");
+  f.activities.helper(key, "agent:a:subagent:early", true);
+  f.activities.register(d); await f.tick(30);
+  assert.equal(f.sent.at(-1)?.event, "start");
+  f.activities.helper(key, "agent:a:subagent:early", false); await f.tick(5);
+  f.activities.end(key, "parent", "replied", true); await f.tick(60);
+  assert.deepEqual([f.sent.at(-1)?.event, f.sent.at(-1)?.phase], ["end", "replied"]);
+  f.activities.close();
+});
+
+/** The plugin as OpenClaw loads it, with `respond` that hands back what was answered. */
+async function loadPlugin(prefix: string) {
+  const folder = mkdtempSync(join(tmpdir(), prefix)), methods = new Map(), observers: any[] = [];
+  let event: any, service: any;
+  const mock: any = { definePluginEntry: (p: any) => p, resolveGatewayAuth: () => ({}),
+    createOperatorApprovalsGatewayClient: async (options: any) => { observers.push(options); return { start() {}, stop() {} }; },
+    GatewayClient: class { constructor(options: any) { observers.push(options); } start() {} stop() {} } };
+  (globalThis as any).__moonstoneActivityTest = mock;
+  const source = readFileSync(new URL("../index.ts", import.meta.url), "utf8")
+    .replace(/import .* from "openclaw\/plugin-sdk\/gateway-runtime";/u, 'const { createOperatorApprovalsGatewayClient, GatewayClient, resolveGatewayAuth } = globalThis.__moonstoneActivityTest;')
+    .replace(/import .* from "openclaw\/plugin-sdk\/plugin-entry";/u, 'const { definePluginEntry } = globalThis.__moonstoneActivityTest;')
+    .replace(/from "\.\/([\w-]+)\.ts"/gu, (_, name) => `from "${new URL(`../${name}.ts`, import.meta.url)}"`);
+  writeFileSync(join(folder, "plugin.mjs"), stripTypeScriptTypes(source));
+  const plugin = (await import(pathToFileURL(join(folder, "plugin.mjs")).href)).default;
+  plugin.register({ registerTool() {}, logger: { warn() {} }, runtime: { state: { resolveStateDir: () => folder }, events: { onAgentEvent: (fn: any) => { event = fn; return () => {}; }, onSessionTranscriptUpdate: () => () => {} } }, registerGatewayMethod: (name: string, fn: any) => methods.set(name, fn), on() {}, registerService: (value: any) => service = value });
+  const call = async (method: string, params = {}) => {
+    let result: any;
+    await methods.get(`moonstone.notifications.${method}`)({ params, client: { connect: { scopes: ["operator.admin"] } }, respond: (ok: boolean, value: any) => { assert.ok(ok); result = value; } });
+    return result;
+  };
+  await service.start({ config: {} });
+  return { folder, call, approvals: observers[0], event: (e: any) => event(e),
+    close() { service.stop(); delete (globalThis as any).__moonstoneActivityTest; rmSync(folder, { recursive: true }); } };
+}
+const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(setImmediate); };
+const other = (id: string) => ({ ...device(), id, forwarder: `https://openclaw-client-relay.linuz90.workers.dev/v1/forward/${id}`, activities: undefined });
+
+test("an approval alerts every device at once, the one whose row shows its chat included", async () => {
+  const original = globalThis.fetch, alerted: string[] = [];
+  let release: (status: number) => void = () => {};
+  globalThis.fetch = (async (url, options) => {
+    const body = JSON.parse(options!.body as string);
+    if (String(url).includes("/v1/forward/")) { alerted.push(String(url).split("/").at(-1)!); return new Response(null, { status: 200 }); }
+    if (body.phase !== "needsYou") return new Response(null, { status: 200 });
+    return new Promise((done) => { release = (status) => done(new Response(null, { status })); });
+  }) as any;
+  let p: Awaited<ReturnType<typeof loadPlugin>> | undefined;
+  try {
+    p = await loadPlugin("moonstone-plugin-human-");
+    const phone = device({ mode: "manual", currentRun: { id: "run", startedAt: Date.now() / 1000 } });
+    await p.call("register", phone); await p.call("register", other("mac")); await flush();
+    p.approvals.onEvent({ event: "exec.approval.requested", payload: { id: "a1", request: { sessionKey: phone.activities![0].sessionKey, command: "ls" } } });
+    await flush();
+    assert.deepEqual(alerted.sort(), ["mac", "one"], "no alert waits on the phone's card");
+    release(200); await flush();
+    assert.deepEqual(alerted.sort(), ["mac", "one"], "the card taking Needs you sends nothing more, and takes nothing back");
+  } finally { p?.close(); globalThis.fetch = original; }
+});
+
+test("a 401 or 410 removes the registration it was sent with, not a newer one, and ends that device's rows", async () => {
+  const original = globalThis.fetch, activity: any[] = [];
+  let answer = async (_token: string) => 200;
+  globalThis.fetch = (async (url, options) => {
+    const token = String((options!.headers as any).authorization).slice("Bearer ".length);
+    if (String(url).includes("/v1/activity/")) { activity.push(JSON.parse(options!.body as string)); return new Response(null, { status: 200 }); }
+    return new Response(null, { status: await answer(token) });
+  }) as any;
+  let p: Awaited<ReturnType<typeof loadPlugin>> | undefined;
+  try {
+    p = await loadPlugin("moonstone-plugin-gone-");
+    const d = device({ mode: "manual", currentRun: { id: "run", startedAt: Date.now() / 1000 } });
+    await p.call("register", { ...d, token: "old" }); await flush();
+    assert.equal(activity.at(-1)?.event, "start");
+    // The app registers again, with a new token, while an alert sent with the old one is out.
+    answer = async (token) => {
+      if (token === "old") { await p!.call("register", { ...d, token: "new" }); return 410; }
+      return 200;
+    };
+    assert.equal((await p.call("test", { id: d.id })).status, 410);
+    assert.deepEqual((await p.call("status")).devices.map((x: any) => x.id), [d.id]);
+    const stored = JSON.parse(readFileSync(join(p.folder, "moonstone/devices.json"), "utf8"));
+    assert.deepEqual(stored.map((x: Device) => x.token), ["new"]);
+    const rows = activity.length;
+
+    // The current token refused: the device goes, and so does its row.
+    answer = async () => 410;
+    assert.equal((await p.call("test", { id: d.id })).status, 410);
+    await flush();
+    assert.deepEqual((await p.call("status")).devices, []);
+    assert.deepEqual(activity.slice(rows).map((e) => [e.event, e.phase]), [["end", "stopped"]]);
+    p.event({ sessionKey: d.activities![0].sessionKey, runId: "later", stream: "lifecycle", data: { phase: "start" } }); await flush();
+    assert.equal(activity.length, rows + 1);
+  } finally { p?.close(); globalThis.fetch = original; }
+});
+
+test("step kinds follow the table both plugins share", () => {
+  const vectors = JSON.parse(readFileSync(new URL("../../test-vectors/step-kinds.json", import.meta.url), "utf8")).cases as Record<string, string | null>;
+  for (const [name, kind] of Object.entries(vectors)) assert.equal(stepKind(name) ?? null, kind, name);
+  assert.equal(stepKind(undefined), undefined);
+});
+
+test("a row says what kind of work its run is doing, a change of step alone at most every 10 seconds", async () => {
+  const f = fixture(timing), d = device(), key = d.activities![0].sessionKey;
+  f.activities.register(away(d, true)); f.activities.start(key, "run");
+  f.activities.tool(key, "run", "exec", "call-1");
+  f.activities.tool(key, "run", "exec", "call-1");
+  f.activities.tool(key, "other-run", "read", "call-2");
+  f.activities.tool(key, "run", "message", "call-3");
+  assert.equal(f.sent.length, 0, "nothing goes out for a row not yet on the card");
+  await f.tick(60);
+  assert.deepEqual([f.sent.at(-1)?.event, f.sent.at(-1)?.step, f.sent.at(-1)?.steps, f.sent.at(-1)?.stepAt], ["start", "command", 1, 1000],
+    "the start says the step so far: a call named twice counts once, another turn's and a message's not at all");
+  f.activities.tool(key, "run", "web_search", "call-4"); await f.tick();
+  assert.equal(f.sent.length, 1, "a step right after the start waits");
+  await f.tick(3); f.activities.tool(key, "run", "Read", "call-5");
+  await f.tick(6); assert.equal(f.sent.length, 1);
+  await f.tick(1);
+  assert.deepEqual([f.sent.at(-1)?.event, f.sent.at(-1)?.phase, f.sent.at(-1)?.step, f.sent.at(-1)?.steps, f.sent.at(-1)?.stepAt], ["update", "working", "read", 3, 1063],
+    "10 seconds on, one update with the latest step");
+  await f.tick(30); f.activities.tool(key, "run", "edit", "call-6"); await f.tick();
+  assert.deepEqual([f.sent.at(-1)?.step, f.sent.at(-1)?.steps], ["edit", 4], "after a quiet spell a step goes out at once");
+  f.activities.tool(key, "run", "bash", "call-7");
+  f.activities.human(key, "approval");
+  await f.tick();
+  assert.deepEqual([f.sent.at(-1)?.phase, f.sent.at(-1)?.step, f.sent.at(-1)?.steps], ["needsYou", "command", 5], "a phase change goes at once, with the current step");
+  const count = f.sent.length; await f.tick(10); assert.equal(f.sent.length, count, "and the held step went with it");
+  f.activities.end(key, "run", "replied"); await f.tick();
+  assert.equal(f.sent.at(-1)?.event, "end"); assert.equal(f.sent.at(-1)?.step, undefined, "an end says no step");
+  assert.equal(f.scheduled.size, 0); f.activities.close();
+});
+
+test("a step held back dies with its row", async () => {
+  const f = fixture(timing), d = device(), key = d.activities![0].sessionKey;
+  f.activities.register(away(d, true)); f.activities.start(key, "run"); await f.tick(60);
+  f.activities.tool(key, "run", "exec", "a"); f.activities.end(key, "run", "stopped"); await f.tick(20);
+  assert.deepEqual(f.sent.map(e => e.event), ["start", "end"]); assert.equal(f.scheduled.size, 0); f.activities.close();
+});
+
+test("a relay older than the step fields gets the same event without them", async () => {
+  const original = globalThis.fetch, sent: any[] = [];
+  globalThis.fetch = (async (_url, options) => { const body = JSON.parse(options!.body as string); sent.push(body); return new Response(null, { status: body.step ? 400 : 200 }); }) as any;
+  try {
+    const e: ActivityEvent = { v: 1, trackingID, runID: "a".repeat(64), seq: 4, event: "update", startedAt: 1000, phase: "working", needsYou: 0, step: "read", steps: 2, stepAt: 1010 };
+    assert.equal(await forwardActivity(device(), e), true);
+    assert.equal(sent.length, 2); assert.deepEqual(sent[1], { v: 1, trackingID, runID: "a".repeat(64), seq: 4, event: "update", startedAt: 1000, phase: "working", needsYou: 0 });
+  } finally { globalThis.fetch = original; }
+});
+
+test("a step update goes once, briefly, and every event of a row in order", async () => {
+  const original = globalThis.fetch, timeout = AbortSignal.timeout, sent: any[] = [], waits: number[] = [];
+  AbortSignal.timeout = ((ms: number) => { waits.push(ms); return timeout(ms); }) as any;
+  globalThis.fetch = (async (_url, options) => { sent.push(JSON.parse(options!.body as string)); return new Response(null, { status: 502 }); }) as any;
+  try {
+    const e: ActivityEvent = { v: 1, trackingID, runID: "a".repeat(64), seq: 4, event: "update", startedAt: 1000, phase: "working", needsYou: 0, step: "read", steps: 2, stepAt: 1010 };
+    assert.equal(await forwardActivity(device(), e, true), false);
+    assert.deepEqual([sent.length, waits], [1, [3000]], "a step alone, made moot by the next, holds the row's queue for 3 seconds at most");
+  } finally { globalThis.fetch = original; AbortSignal.timeout = timeout; }
+  // The relay drops an event older than the last it took, so nothing may overtake.
+  let release!: () => void;
+  const order: number[] = [], held = new Promise<void>(resolve => release = resolve);
+  const f = fixture(timing), d = device(), key = d.activities![0].sessionKey;
+  const activities = new Activities((() => { let n = 0; return () => ++n; })(), async (_, e, stepOnly) => { if (stepOnly) await held; order.push(e.seq); return true; },
+    { now: () => 1000 + order.length, later: setTimeout, cancel: clearTimeout, threshold: 0, settle: 0, quick: 0, window: Infinity, cap: 8 * 3600, grace: 60, stepGap: 0 });
+  activities.register(away(d, true)); activities.start(key, "run");
+  await new Promise(setImmediate);
+  activities.tool(key, "run", "exec", "a"); activities.human(key, "approval"); activities.human(key, "approval", true);
+  release(); await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(order, [1, 2, 3, 4]);
+  activities.close(); f.activities.close();
+});
+
+test("an end is never dated before a start the phone seeded on a clock ahead of the gateway's", async () => {
+  const f = fixture(), d = device({ mode: "manual", currentRun: { id: "run", startedAt: 1030 } }), key = d.activities![0].sessionKey;
+  f.activities.register(d); await f.tick();
+  f.activities.end(key, "run", "replied"); await f.tick();
+  assert.equal(f.sent.at(-1)?.event, "end"); assert.equal(f.sent.at(-1)?.endedAt, 1030);
+  f.activities.close();
 });

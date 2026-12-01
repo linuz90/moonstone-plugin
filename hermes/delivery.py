@@ -17,7 +17,7 @@ import urllib.request
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from .seal import decode, encode, seal
-from .activity import activities_registration
+from .activity import STEP_FIELDS, activities_registration
 
 LOG = logging.getLogger("moonstone.notifications")
 
@@ -29,8 +29,12 @@ def forwarder_origin():
 
 
 MAX_MUTED = 256
-# A registration with every chat muted: the device itself, plus each muted session key and its end.
-MAX_REGISTRATION = 64 * 1024
+MAX_FOLLOWED = 256
+# The queue's 64 places are for alerts and phase changes: a step-only update joins only while
+# fewer than this many wait.
+STEP_ROOM = 16
+# Room for both full lists of 512-character session keys, even when JSON escapes non-ASCII keys.
+MAX_REGISTRATION = 4 * 1024 * 1024
 
 
 def muted_registration(value):
@@ -46,6 +50,16 @@ def muted_registration(value):
     return dict(value) or None
 
 
+def followed_registration(value):
+    if value is None:
+        return None
+    if not isinstance(value, list) or len(value) > MAX_FOLLOWED or any(
+        not isinstance(key, str) or not key.startswith("agent:") or len(key) > 512 for key in value
+    ):
+        raise ValueError("Invalid followed chats")
+    return list(value) or None
+
+
 GUEST = re.compile(r"^agent:[^:]+:((?:ios-native-|dashboard:).*)-guest-of-([^:]+)$")
 
 
@@ -56,8 +70,10 @@ def host_key(session_key):
 
 
 def for_device(alert, device, now=None):
-    """A reply in a chat this device muted is sealed as a silent refresh: the app still reads it and
-    marks the chat unread, with no sound or banner. Approvals, questions and failed tasks alert."""
+    """Skip an unfollowed channel's request if the device opted out. Refresh a muted chat's reply."""
+    if (alert.get("askedIn") and "test" not in alert and device.get("otherChannels") is False
+            and alert.get("sessionKey") not in device.get("followed", ())):
+        return None
     muted = device.get("muted")
     if alert.get("kind") != "reply" or not muted or "test" in alert:
         return alert
@@ -88,8 +104,19 @@ def registration(value):
     ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), public)
     activities = activities_registration(value.get("activities"))
     muted = muted_registration(value.get("muted"))
+    followed = followed_registration(value.get("followed"))
+    if "otherChannels" in value and type(value["otherChannels"]) is not bool:
+        raise ValueError("Expected other channels preference")
     return {**{key: value[key] for key in ("v", "id", "name", "forwarder", "token", "p256dh", "auth", "text")},
-            **({"activities": activities} if activities else {}), **({"muted": muted} if muted else {})}
+            **({"activities": activities} if activities else {}), **({"muted": muted} if muted else {}),
+            **({"otherChannels": value["otherChannels"]} if "otherChannels" in value else {}),
+            **({"followed": followed} if followed else {})}
+
+
+def same(a, b):
+    """One registration on the forwarder, its route and the token it answers for, whatever its
+    notification preferences say: those can change each time the app comes and goes."""
+    return a["id"] == b["id"] and a["token"] == b["token"]
 
 
 class Devices:
@@ -134,9 +161,20 @@ class Devices:
             raise ValueError("Device file cannot be a symlink")
         return json.loads(self.file.read_text(encoding="utf-8"))
 
+    def _devices(self):
+        # A record this version can't read (a newer plugin's, before a rollback) costs only its
+        # own device, which the app registers again on its next visit.
+        devices = []
+        for item in self._read():
+            try:
+                devices.append(registration(item))
+            except (ValueError, TypeError):
+                pass
+        return devices
+
     def all(self):
         with self.locked():
-            return [registration(item) for item in self._read()]
+            return self._devices()
 
     def _deliveries(self):
         try:
@@ -148,13 +186,13 @@ class Devices:
     def deliveries(self):
         # Dashboard sibling-profile routes run in a plugin host, apart from the turn's worker.
         with self.locked():
-            ids = {d["id"] for d in self._read()}
+            ids = {d["id"] for d in self._devices()}
             return {key: value for key, value in self._deliveries().items() if key in ids}
 
     def note_delivery(self, device, value):
         with self.locked():
-            records = self._read()
-            if device not in records:
+            records = self._devices()
+            if not any(same(device, d) for d in records):
                 return  # A late answer belongs to a removed or replaced registration.
             ids = {d["id"] for d in records}
             values = {key: item for key, item in self._deliveries().items() if key in ids}
@@ -175,17 +213,17 @@ class Devices:
 
     def change(self, device=None, remove=None):
         with self.locked():
-            records = self._read()
+            records = self._devices()
             if device is not None:
                 device = registration(device)
-                if device not in records:
+                if not any(same(device, d) for d in records):
                     health = self._deliveries()
                     if health.pop(device["id"], None) is not None:
                         self._save_health(health)
                 records = [d for d in records if d["id"] != device["id"]] + [device]
             if remove is not None:
                 # A late 410 must not erase a freshly re-registered device with the same id.
-                records = [d for d in records if d != remove]
+                records = [d for d in records if not same(d, remove)]
             fd, temp = tempfile.mkstemp(prefix=".moonstone-", dir=self.file.parent)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as out:
@@ -208,7 +246,6 @@ class Delivery:
         self.devices = devices
         self.pending = queue.Queue(maxsize=64)
         self.stopping = threading.Event()
-        self.activity_handled = lambda device, alert: False
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         # Cloudflare, in front of the forwarder, refuses urllib's default User-Agent
         # ("Python-urllib/3.x") with a 403 (error 1010) before the forwarder sees the request.
@@ -224,22 +261,31 @@ class Delivery:
         except queue.Full:
             LOG.warning("Moonstone push queue full; dropped notification")
 
-    def submit_activity(self, device, event, callback):
+    def submit_activity(self, device, event, step_only=False):
         if self.stopping.is_set():
             return
+        # An update that changes only the step is made moot by the row's next one: it never takes room
+        # an alert or a phase change needs. It still queues in order, since the relay drops an event
+        # older than the last it took.
+        if step_only and self.pending.qsize() >= STEP_ROOM:
+            return
         try:
-            self.pending.put_nowait((device, event, callback))
+            self.pending.put_nowait((device, event, step_only))
         except queue.Full:
             LOG.warning("Moonstone push queue full; dropped activity")
 
-    def _activity_post(self, device, event):
+    def _activity_post(self, device, event, step_only=False):
+        # A step alone goes once, with a short wait: everything after it waits on this worker.
         body = json.dumps(event, separators=(",", ":")).encode()
+        has_steps = any(field in event for field in STEP_FIELDS)
         route = f'{forwarder_origin()}/v1/activity/{urllib.parse.quote(device["id"], safe="")}'
-        for _ in range(3 if event["event"] == "end" else 2):
+        attempts_left = 1 if step_only else 3 if event["event"] == "end" else 2
+        while attempts_left:
+            attempts_left -= 1
             request = urllib.request.Request(route, data=body, headers={
                 "Authorization": "Bearer " + device["token"], "Content-Type": "application/json"})
             try:
-                with self.http.open(request, timeout=5) as response:
+                with self.http.open(request, timeout=2 if step_only else 5) as response:
                     code = response.status
             except urllib.error.HTTPError as error:
                 code = error.code
@@ -247,6 +293,13 @@ class Delivery:
             except (OSError, ValueError):
                 continue
             if code == 502:
+                continue
+            if code == 400 and has_steps:
+                # Older relays reject unknown fields. Retry the same sequence without the steps.
+                body = json.dumps({key: value for key, value in event.items() if key not in STEP_FIELDS},
+                                  separators=(",", ":")).encode()
+                has_steps = False
+                attempts_left += 1  # The compatibility retry has its own attempt.
                 continue
             # Live Activity failures never retire the ordinary device registration.
             return code == 200
@@ -260,17 +313,19 @@ class Delivery:
                 continue
             try:
                 if isinstance(alert, tuple):
-                    device, event, callback = alert
+                    device, event, step_only = alert
                     try:
-                        callback(self._activity_post(device, event))
+                        self._activity_post(device, event, step_only)
                     except Exception:
                         LOG.warning("Moonstone activity push failed")
                     continue
+                # A Live Activity row showing an ask's chat never stands in for its alert: the row's
+                # Needs you is no notification, and the relay taking it doesn't mean the card shows.
                 for device in self.devices.all():
-                    if self.activity_handled(device, alert):
-                        continue
                     try:
-                        self.send(device, for_device(alert, device))
+                        outgoing = for_device(alert, device)
+                        if outgoing is not None:
+                            self.send(device, outgoing)
                     except Exception:
                         LOG.warning("Moonstone push failed")  # Exception text can contain secrets.
             except Exception:
@@ -293,8 +348,10 @@ class Delivery:
 
     def send(self, device, alert):
         seq = self.devices.next_seq()
+        payload = {**alert, "seq": seq}
+        payload.pop("askedIn", None)  # Only the gateway uses the channel to decide who gets it.
         try:
-            code = self._post(device, {**alert, "seq": seq})
+            code = self._post(device, payload)
         except Exception:
             self.note(device, alert, seq, 0)
             raise
