@@ -1,6 +1,7 @@
 """Hermes observers and authenticated registration for Moonstone sealed notifications."""
 
 import asyncio
+import importlib
 import json
 import logging
 import sys
@@ -12,7 +13,7 @@ from .cron import CronDelivery, adapter as cron_adapter
 from . import guide
 
 LOG = logging.getLogger("moonstone.notifications")
-VERSION = "0.10.1"
+VERSION = "0.10.3"
 PROTOCOL = 2  # Bumped whenever a device needs something new from this plugin. PROTOCOL.md.
 
 # Match the Hermes relay's allowlist. See README.md, "What could break between Hermes releases".
@@ -41,6 +42,20 @@ def reply_kind(session, platform=""):
         return None
     return "refresh"
 
+
+
+def clarify_wait():
+    """How long Hermes waits on a question before going ahead without an answer, read as Hermes
+    reads it for the wait about to start, or None when it waits for good or can't be read. The
+    hook carries no deadline, so the card's countdown comes from here: see "What could break
+    between Hermes releases" in README.md."""
+    for module in ("approval.clarify_gateway", "tools.clarify_gateway"):
+        try:
+            seconds = importlib.import_module(module).get_clarify_timeout()
+        except Exception:
+            continue
+        return seconds if type(seconds) in (int, float) and 0 < seconds < 8 * 3600 else None
+    return None
 
 class Notifications:
     version = VERSION
@@ -130,7 +145,10 @@ class Notifications:
         # a newer compression segment. Keep normal sealed routing unchanged.
         activity_session = session_key if isinstance(session_key, str) and session_key else session_id
         try:
-            self.activities.human(f"agent:{self.profile}:{activity_session}", request_id)
+            # A messaging channel asks a batch one card at a time, each with a wait of its own, so
+            # one deadline for the call would run out early there.
+            self.activities.human(f"agent:{self.profile}:{activity_session}", request_id,
+                                  wait=clarify_wait() if kind == "clarify" and not source else None)
         except (OSError, ValueError):
             pass  # Registration storage failures must not affect a turn.
 

@@ -17,7 +17,7 @@ import urllib.request
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from .seal import decode, encode, seal
-from .activity import STEP_FIELDS, activities_registration
+from .activity import NEWER_FIELDS, activities_registration
 
 LOG = logging.getLogger("moonstone.notifications")
 
@@ -277,7 +277,7 @@ class Delivery:
     def _activity_post(self, device, event, step_only=False):
         # A step alone goes once, with a short wait: everything after it waits on this worker.
         body = json.dumps(event, separators=(",", ":")).encode()
-        has_steps = any(field in event for field in STEP_FIELDS)
+        has_newer = any(field in event for field in NEWER_FIELDS)
         route = f'{forwarder_origin()}/v1/activity/{urllib.parse.quote(device["id"], safe="")}'
         attempts_left = 1 if step_only else 3 if event["event"] == "end" else 2
         while attempts_left:
@@ -294,11 +294,11 @@ class Delivery:
                 continue
             if code == 502:
                 continue
-            if code == 400 and has_steps:
-                # Older relays reject unknown fields. Retry the same sequence without the steps.
-                body = json.dumps({key: value for key, value in event.items() if key not in STEP_FIELDS},
+            if code == 400 and has_newer:
+                # Older relays reject unknown fields. Retry the same sequence without the newer ones.
+                body = json.dumps({key: value for key, value in event.items() if key not in NEWER_FIELDS},
                                   separators=(",", ":")).encode()
-                has_steps = False
+                has_newer = False
                 attempts_left += 1  # The compatibility retry has its own attempt.
                 continue
             # Live Activity failures never retire the ordinary device registration.

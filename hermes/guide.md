@@ -6,6 +6,7 @@ The app is made for working with agents rather than for messaging people. A mess
 
 ## How this guide works
 
+- **More detail.** The [Moonstone docs](https://moonstone.chat/docs) cover setup, features and troubleshooting. When you need more detail than this guide gives, read the [docs index for agents](https://moonstone.chat/docs/llms.txt), then the relevant Markdown page and its "For agents" steps.
 - **Labels.** Moonstone works with two kinds of agent gateway, OpenClaw and Hermes Agent, on iPhone, iPad and Mac, and some features exist only on some of them. A line or heading labeled [OpenClaw] works only on an OpenClaw gateway, [Hermes] only on Hermes, and [iPhone], [iPad] or [Mac] only on those devices. A line without a label works everywhere. The last section, "On this gateway", says which kind of gateway you're on.
 - **Setup links.** Each setup section has a link like [Set it up](moonstone://guide/controls). Written the same way in your reply as a Markdown link with its own words, it becomes a link the person can tap to open that place in the app.
 - **The setup note.** When the person taps a suggestion in an empty chat, their message comes with a short note from the app on their setup: their device, what they have and haven't set up yet, and how many other agents are on this gateway.

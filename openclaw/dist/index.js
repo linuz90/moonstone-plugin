@@ -17,7 +17,7 @@ import { registerGuideTool } from "./guide.js";
 import { registerToolStatus } from "./tool-status.js";
 import { registerBrowserPointer } from "./browser-pointer.js";
 
-const VERSION = "0.9.1";
+const VERSION = "0.9.4";
 /** How long a reply quieted for a device waits before it's looked at again: the two minutes another
  * device counts as in use after its last stamp, plus a beat. */
 const RECHECK_MS = 150_000;

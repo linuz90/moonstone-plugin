@@ -8,6 +8,8 @@ import uuid
 
 
 STEP_FIELDS = ("step", "steps", "stepAt")
+# Fields an older relay refuses, so a 400 retries the event without them (`Delivery._activity_post`).
+NEWER_FIELDS = STEP_FIELDS + ("needsYouUntil",)
 STEP_INTERVAL = 10
 STEP_KINDS = {
     name: kind
@@ -83,6 +85,8 @@ class Activities:
         self.devices, self.delivery = devices, delivery
         self.now, self.timer, self.threshold, self.settle, self.window, self.cap = now, timer, threshold, settle, window, cap
         self.targets, self.runs, self.waits = {}, {}, {}
+        # When Hermes stops waiting on each request that says, by request id, on the plugin's clock.
+        self.deadlines = {}
         # When each device was first heard away this time, by device id: a follow added or replaced
         # while it stays away doesn't start the count again.
         self.away = {}
@@ -251,7 +255,9 @@ class Activities:
         self.refresh.daemon = True
         self.refresh.start()
 
-    def human(self, session, request, resolved=False):
+    def human(self, session, request, resolved=False, wait=None):
+        """A request waiting on the person, or its end. `wait`: the seconds Hermes gives it before it
+        goes ahead without an answer, which the row counts down (`needsYouUntil`)."""
         if self.devices is None:
             return
         self.sync()
@@ -260,6 +266,7 @@ class Activities:
                 return
             changed = set()
             if resolved:
+                self.deadlines.pop(request, None)
                 for key, waits in list(self.waits.items()):
                     if request in waits["ids"]:
                         waits["ids"].remove(request)
@@ -281,8 +288,10 @@ class Activities:
                     waits = self.waits[session] = {"ids": ids, "timer": timer}
                     timer.start()
                 waits["ids"].add(request)
+                if wait:
+                    self.deadlines[request] = self.now() + wait
                 if len(waits["ids"]) > 999:
-                    waits["ids"].pop()
+                    self.deadlines.pop(waits["ids"].pop(), None)
                 changed.add(session)
             for key in changed:
                 run = self.runs.get(key)
@@ -374,6 +383,10 @@ class Activities:
                    "runID": hashlib.sha256(run["id"].encode()).hexdigest(), "seq": self.devices.next_seq(),
                    "event": event, "startedAt": run["startedAt"], "phase": phase,
                    "needsYou": min(999, len(run["pending"])) if phase == "needsYou" else 0}
+        until = [self.deadlines[request] for request in run["pending"] if request in self.deadlines] if phase == "needsYou" else []
+        if until:
+            # The soonest a waiting request is given up on: the card counts down to it.
+            message["needsYouUntil"] = math.ceil(min(until))
         if event == "end":
             # Never before the start, which the relay refuses: a start the phone seeded runs on its clock.
             message["endedAt"] = max(self.now(), run["startedAt"])
@@ -390,6 +403,8 @@ class Activities:
         waits = self.waits.pop(session, None)
         if waits:
             waits["timer"].cancel()
+            for request in waits["ids"]:
+                self.deadlines.pop(request, None)
             waits["ids"].clear()
 
     @staticmethod

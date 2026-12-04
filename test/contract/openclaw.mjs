@@ -65,23 +65,66 @@ try {
     "--gateway-auth", "password", "--gateway-password", password, "--secret-input-mode", "ref", "--tailscale", "off", "--skip-channels", "--skip-daemon",
     "--skip-skills", "--skip-search", "--skip-hooks", "--skip-ui", "--skip-health", "--workspace", join(root, "workspace"), "--suppress-gateway-token-output", "--json");
 
-  gateway = spawn(binary, ["gateway", "run", "--port", String(port), "--bind", "loopback"], { env, stdio: "ignore" });
-  for (let i = 0; ; i++) {
-    if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok, () => false)) break;
-    assert.ok(i < 120, "the gateway never answered");
-    await new Promise((done) => setTimeout(done, 1000));
+  const startGateway = async () => {
+    gateway = spawn(binary, ["gateway", "run", "--port", String(port), "--bind", "loopback"], { env, stdio: "ignore" });
+    for (let i = 0; ; i++) {
+      if (await fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok, () => false)) return;
+      assert.ok(i < 120, "the gateway never answered");
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+  };
+  const stopGateway = async () => {
+    const child = gateway;
+    gateway = undefined;
+    if (!child || child.exitCode !== null) return;
+    await new Promise((done) => {
+      const timer = setTimeout(() => { child.kill("SIGKILL"); }, 10000);
+      child.once("exit", () => { clearTimeout(timer); done(); });
+      child.kill();
+    });
+  };
+  const waitForPlugin = async () => {
+    let status;
+    for (let i = 0; ; i++) {
+      status = await call("moonstone.notifications.status").catch(() => null);
+      if (status?.listening?.approvals && status.listening.questions) return status;
+      assert.ok(i < 60, `the plugin never signed in: ${JSON.stringify(status)}`);
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+  };
+
+  await startGateway();
+
+  const hasBootMaintenanceRace = (v) => {
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(v ?? "").trim());
+    if (!m) return false;
+    const [y, mo, d] = m.slice(1, 4).map(Number);
+    return y > 2026 || (y === 2026 && (mo > 12 || (mo === 12 && d >= 1)));
+  };
+
+  const source = process.env.MOONSTONE_INSTALL_SOURCE ?? `git:file://${repo}`;
+  const installPlugin = () => openclaw("plugins", "install", source, "--force", "--accept-capabilities");
+  installPlugin();
+  try {
+    openclaw("plugins", "enable", "moonstone");
+  } catch (error) {
+    // OpenClaw 2026.12.1 runs background plugin maintenance right after boot and reads the
+    // installed-plugin index before taking the lifecycle lease, so an install that lands mid-boot
+    // can be wiped from that index right before `enable` runs (openclaw/README.md, "What could
+    // break between OpenClaw releases"). When `enable` fails with this diagnostic on an affected
+    // release, maintenance has released the lease, so one install + enable retry restores the
+    // index without masking real install failures; the restart check below verifies durability.
+    const plain = `${error?.stdout ?? ""}\n${error?.stderr ?? ""}`.replace(/\u001b\[[0-9;]*m/g, "");
+    const missing = plain
+      .split(/\r?\n/)
+      .some((line) => /^(?:\[openclaw\]\s+Reason:\s*|Error:\s*)?plugin not installed: moonstone$/i.test(line.trim()));
+    if (!hasBootMaintenanceRace(installed) || !missing) throw error;
+    console.log("retrying install after OpenClaw boot plugin maintenance wiped the installed index");
+    installPlugin();
+    openclaw("plugins", "enable", "moonstone");
   }
 
-  openclaw("plugins", "install", process.env.MOONSTONE_INSTALL_SOURCE ?? `git:file://${repo}`, "--force", "--accept-capabilities");
-  openclaw("plugins", "enable", "moonstone");
-
-  let status;
-  for (let i = 0; ; i++) {
-    status = await call("moonstone.notifications.status").catch(() => null);
-    if (status?.listening?.approvals && status.listening.questions) break;
-    assert.ok(i < 60, `the plugin never signed in: ${JSON.stringify(status)}`);
-    await new Promise((done) => setTimeout(done, 1000));
-  }
+  const status = await waitForPlugin();
   assert.equal(status.protocol, 2);
   assert.equal(status.liveActivities, 2);
   console.log(`plugin ${status.version} installed from ${process.env.MOONSTONE_INSTALL_SOURCE ?? "this checkout"}, approvals and questions signed in with a password`);
@@ -114,6 +157,13 @@ try {
   assert.equal(delivery?.status, 200);
   assert.equal(delivery?.seq, injected.seq);
   console.log("status reports the last delivery");
+
+  await stopGateway();
+  await startGateway();
+  const restarted = await waitForPlugin();
+  assert.equal(restarted.protocol, 2);
+  assert.equal(restarted.liveActivities, 2);
+  console.log("plugin survived a gateway restart");
   console.log("OK");
 } finally {
   gateway?.kill();

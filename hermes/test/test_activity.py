@@ -164,6 +164,36 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(self.events[-1]["event"], "end")
         self.assertTrue(set(STEP_FIELDS).isdisjoint(self.events[-1]))
 
+    def test_a_waiting_row_counts_down_to_the_soonest_request_given_up_on(self):
+        self.activities.start(SESSION, "run")
+        self.clock.tick(20)
+        self.activities.human(SESSION, "question", wait=90)
+        self.assertEqual((self.events[-1]["phase"], self.events[-1]["needsYouUntil"]), ("needsYou", 1110))
+        self.clock.tick(10.5)
+        self.activities.human(SESSION, "second", wait=30)
+        self.assertEqual(self.events[-1]["needsYouUntil"], 1061, "the soonest, in whole seconds rounded up")
+        self.activities.human(SESSION, "approval")
+        self.assertEqual(self.events[-1]["needsYouUntil"], 1061, "a request with no deadline leaves the others'")
+        self.activities.human("", "second", resolved=True)
+        self.assertEqual(self.events[-1]["needsYouUntil"], 1110)
+        self.activities.human("", "question", resolved=True)
+        self.assertEqual(self.events[-1]["needsYou"], 1)
+        self.assertNotIn("needsYouUntil", self.events[-1])
+        self.activities.human("", "approval", resolved=True)
+        self.assertEqual(self.events[-1]["phase"], "working")
+        self.assertNotIn("needsYouUntil", self.events[-1])
+        self.assertEqual(self.activities.deadlines, {})
+
+    def test_clarify_wait_reads_hermes_timeout_and_waits_for_good_as_none(self):
+        for seconds, expected in ((90, 90), (0, None), (-1, None), ("90", None)):
+            with self.subTest(seconds=seconds), patch.dict(sys.modules, {"approval.clarify_gateway": SimpleNamespace(get_clarify_timeout=lambda: seconds)}):
+                self.assertEqual(plugin.clarify_wait(), expected)
+        # v0.23.5 and older keep it under tools/.
+        with patch.dict(sys.modules, {"approval.clarify_gateway": None, "tools.clarify_gateway": SimpleNamespace(get_clarify_timeout=lambda: 3600)}):
+            self.assertEqual(plugin.clarify_wait(), 3600)
+        with patch.dict(sys.modules, {"approval.clarify_gateway": None, "tools.clarify_gateway": None}):
+            self.assertIsNone(plugin.clarify_wait())
+
     def test_step_count_caps_while_latest_kind_and_time_keep_changing(self):
         self.activities.start(SESSION, "run")
         for index in range(1000):
@@ -587,6 +617,32 @@ class HookTests(unittest.TestCase):
                 unload[0]()
                 service.delivery.worker.join(2)
 
+    def test_only_a_question_asked_in_the_app_carries_its_deadline(self):
+        # A messaging channel asks a batch one card at a time, each with its own wait.
+        with tempfile.TemporaryDirectory() as home:
+            hooks, unload = {}, []
+            ctx = SimpleNamespace(profile_name="default", current_cron_execution=lambda: None,
+                                  register_hook=lambda name, callback: hooks.__setitem__(name, callback),
+                                  register_platform_handler=lambda *_: None, register_platform=lambda *_, **kw: None, register_tool=lambda **_: None, on_unload=unload.append,
+                                  register_cli_command=lambda *_: None)
+            constants = SimpleNamespace(get_hermes_home=lambda: home, get_default_hermes_root=lambda **_: home)
+            with patch.dict(sys.modules, {"hermes_constants": constants, "gateway.platforms.send_targets": SimpleNamespace(StandaloneSendPolicy=lambda **kwargs: kwargs)}), patch.object(Delivery, "_activity_post", return_value=True) as post, patch.object(Delivery, "send", return_value=200), patch.object(plugin, "clarify_wait", return_value=90):
+                plugin.register(ctx)
+                service = plugin._notifications
+                _, device = recipient()
+                device["activities"] = [{**follow(), "mode": "manual", "currentRun": {"id": "turn", "startedAt": time.time()}}]
+                service.devices.change(device=device)
+                hooks["pre_llm_call"](session_id="ios-native-test", turn_id="turn")
+                hooks["on_human_input_request"](kind="clarify", session_id="ios-native-test", request_id="telegram", prompt="Which?", platform="telegram")
+                service.delivery.pending.join()
+                self.assertEqual(post.call_args.args[1]["phase"], "needsYou")
+                self.assertNotIn("needsYouUntil", post.call_args.args[1])
+                hooks["on_human_input_request"](kind="clarify", session_id="ios-native-test", request_id="app", prompt="Which?")
+                service.delivery.pending.join()
+                self.assertAlmostEqual(post.call_args.args[1]["needsYouUntil"], time.time() + 90, delta=3)
+                unload[0]()
+                service.delivery.worker.join(2)
+
     def test_a_sudo_prompt_never_counts_as_needing_you(self):
         with tempfile.TemporaryDirectory() as home:
             hooks, unload = {}, []
@@ -670,14 +726,14 @@ class HookTests(unittest.TestCase):
         self.assertEqual(request.call_count, 1)
         self.assertEqual(request.call_args.kwargs["timeout"], 2)
 
-    def test_activity_400_retries_the_same_sequence_without_step_fields(self):
+    def test_activity_400_retries_the_same_sequence_without_newer_fields(self):
         _, device = recipient()
         delivery = Delivery(None)
         self.addCleanup(delivery.worker.join, 2)
         self.addCleanup(delivery.close)
         legacy_event = {"v": 1, "trackingID": TRACKING, "runID": "a" * 64, "seq": 5,
                         "event": "update", "startedAt": 1000, "phase": "working", "needsYou": 0}
-        event = dict(legacy_event, step="command", steps=9, stepAt=1020)
+        event = dict(legacy_event, step="command", steps=9, stepAt=1020, needsYouUntil=1090)
         with patch.object(delivery.http, "open") as request:
             request.return_value.__enter__.return_value = SimpleNamespace(status=200)
             for failures in ((400,), (502, 400)):
